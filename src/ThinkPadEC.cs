@@ -74,8 +74,9 @@ namespace ThinkFanControl
         private ushort _cmdPort = 0x66;
         private int _ecRevision = -1;
 
-        // Active sensor discovery cache (reduces 0x62/0x66 reads by >50% by skipping dead 0x00/0x80 slots)
+        // Active sensor discovery cache (reduces 0x62/0x66 reads by skipping permanently dead 0x00/0x80 slots)
         private readonly bool[] _sensorKnownDead = new bool[12];
+        private readonly int[] _sensorDeadStreak = new int[12];
         private int _snapshotCounter = 0;
 
         // Erratic sensor guard state
@@ -323,6 +324,7 @@ namespace ThinkFanControl
         private void ResetSensorGuards()
         {
             Array.Clear(_sensorKnownDead, 0, _sensorKnownDead.Length);
+            Array.Clear(_sensorDeadStreak, 0, _sensorDeadStreak.Length);
             Array.Clear(_sensorPrev, 0, _sensorPrev.Length);
             Array.Clear(_sensorJumpLo, 0, _sensorJumpLo.Length);
             Array.Clear(_sensorJumpHi, 0, _sensorJumpHi.Length);
@@ -810,7 +812,8 @@ namespace ThinkFanControl
 
                 for (int i = 0; i < sensorLimit; i++)
                 {
-                    if (_sensorKnownDead[i] && !rescanDeadSlots) continue;
+                    // NEVER skip CPU sensor (index 0, reg 0x78)
+                    if (i != 0 && _sensorKnownDead[i] && !rescanDeadSlots) continue;
 
                     byte addr = (i < 8) ? (byte)(REG_TEMP0 + i) : (byte)(REG_TEMP1 + (i - 8));
                     byte raw1;
@@ -819,10 +822,34 @@ namespace ThinkFanControl
 
                     if (raw1 == 0x00 || raw1 == 0x80 || raw1 == 0xFF)
                     {
-                        if (_snapshotCounter >= 2) _sensorKnownDead[i] = true;
-                        continue;
+                        // If this sensor is CPU (0x78) or was previously alive, retry once after 5ms
+                        // in case acpi.sys transiently collided on 0x62/0x66
+                        if (i == 0 || _sensorPrev[i] > 0)
+                        {
+                            Thread.Sleep(5);
+                            byte rawRetry;
+                            if (ReadEcByteAtomic(addr, out rawRetry, out r) &&
+                                rawRetry != 0x00 && rawRetry != 0x80 && rawRetry != 0xFF)
+                            {
+                                raw1 = rawRetry;
+                            }
+                            else
+                            {
+                                continue;
+                            }
+                        }
+                        else
+                        {
+                            _sensorDeadStreak[i]++;
+                            if (_sensorDeadStreak[i] >= 3)
+                            {
+                                _sensorKnownDead[i] = true;
+                            }
+                            continue;
+                        }
                     }
 
+                    _sensorDeadStreak[i] = 0;
                     _sensorKnownDead[i] = false;
                     if (raw1 >= 118 || raw1 <= 5) continue;
 
@@ -882,6 +909,9 @@ namespace ThinkFanControl
                 }
                 else
                 {
+                    // Never keep dead-sensor cache if zero sensors were read; rescan all next cycle
+                    Array.Clear(_sensorKnownDead, 0, _sensorKnownDead.Length);
+                    Array.Clear(_sensorDeadStreak, 0, _sensorDeadStreak.Length);
                     LastError = "Sensores EC en 0x78-0x7F sin lectura valida en este ciclo.";
                 }
                 return snap;
