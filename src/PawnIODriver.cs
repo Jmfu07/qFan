@@ -154,11 +154,49 @@ namespace ThinkFanControl
 
         public static bool TryStartDriverService()
         {
+            return TryStartNamedService("PawnIO");
+        }
+
+        public static bool TryStopDriverService()
+        {
+            return TryStopNamedService("PawnIO");
+        }
+
+        public static int GetNamedServiceState(string serviceName)
+        {
+            IntPtr scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
+            if (scm == IntPtr.Zero) return 0;
+            try
+            {
+                IntPtr svc = OpenServiceW(scm, serviceName, SERVICE_QUERY_STATUS);
+                if (svc == IntPtr.Zero) return 0;
+                try
+                {
+                    SERVICE_STATUS st;
+                    if (QueryServiceStatus(svc, out st))
+                    {
+                        return st.dwCurrentState;
+                    }
+                    return 0;
+                }
+                finally
+                {
+                    CloseServiceHandle(svc);
+                }
+            }
+            finally
+            {
+                CloseServiceHandle(scm);
+            }
+        }
+
+        public static bool TryStartNamedService(string serviceName)
+        {
             IntPtr scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
             if (scm == IntPtr.Zero) return false;
             try
             {
-                IntPtr svc = OpenServiceW(scm, "PawnIO", SERVICE_QUERY_STATUS | SERVICE_START);
+                IntPtr svc = OpenServiceW(scm, serviceName, SERVICE_QUERY_STATUS | SERVICE_START);
                 if (svc == IntPtr.Zero) return false;
                 try
                 {
@@ -186,13 +224,13 @@ namespace ThinkFanControl
             }
         }
 
-        public static bool TryStopDriverService()
+        public static bool TryStopNamedService(string serviceName)
         {
             IntPtr scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
             if (scm == IntPtr.Zero) return false;
             try
             {
-                IntPtr svc = OpenServiceW(scm, "PawnIO", SERVICE_QUERY_STATUS | SERVICE_STOP);
+                IntPtr svc = OpenServiceW(scm, serviceName, SERVICE_QUERY_STATUS | SERVICE_STOP);
                 if (svc == IntPtr.Zero) return true;
                 try
                 {

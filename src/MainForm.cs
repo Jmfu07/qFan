@@ -21,6 +21,7 @@ namespace ThinkFanControl
         private int _pendingSmartTicks = 0;
         private int _biosOverrideCount = 0;
         private int _workerBusy = 0;
+        private bool _litssvcStoppedByUs = false;
         private bool _reallyExiting = false;
 
         // UI Controls
@@ -46,6 +47,7 @@ namespace ThinkFanControl
         private Button _btnPresetBalanced;
         private Button _btnPresetGaming;
         private Button _btnHystCycle;
+        private CheckBox _chkPauseLitssvc;
 
         private NotifyIcon _trayIcon;
         private ContextMenuStrip _trayMenu;
@@ -269,16 +271,30 @@ namespace ThinkFanControl
             Controls.Add(_lblStatus);
 
             LinkLabel lnkPawnIO = new LinkLabel();
-            lnkPawnIO.Text = "Driver oficial PawnIO (WHQL): pawnio.eu";
+            lnkPawnIO.Text = "Driver PawnIO: pawnio.eu";
             lnkPawnIO.LinkColor = AccentBlue;
             lnkPawnIO.ActiveLinkColor = ThinkRed;
             lnkPawnIO.Font = new Font("Segoe UI", 8.3f);
-            lnkPawnIO.SetBounds(16, 654, 300, 18);
+            lnkPawnIO.SetBounds(16, 655, 175, 18);
             lnkPawnIO.LinkClicked += delegate
             {
                 try { Process.Start("https://pawnio.eu/"); } catch { }
             };
             Controls.Add(lnkPawnIO);
+
+            _chkPauseLitssvc = new CheckBox();
+            _chkPauseLitssvc.Text = "Pausar Lenovo Thermal (LITSSVC) en Smart/Manual";
+            _chkPauseLitssvc.Checked = _config.PauseLenovoThermalService;
+            _chkPauseLitssvc.Font = new Font("Segoe UI", 8.2f);
+            _chkPauseLitssvc.ForeColor = TextMuted;
+            _chkPauseLitssvc.SetBounds(200, 653, 298, 20);
+            _chkPauseLitssvc.CheckedChanged += delegate
+            {
+                _config.PauseLenovoThermalService = _chkPauseLitssvc.Checked;
+                _config.Save();
+                ThreadPool.QueueUserWorkItem(delegate { SyncLitssvcState(); });
+            };
+            Controls.Add(_chkPauseLitssvc);
 
             UpdateModeAndLevelButtons();
         }
@@ -425,7 +441,7 @@ namespace ThinkFanControl
                         _lblBackend.ForeColor = AccentGreen;
                         if (ok)
                         {
-                            _lblStatus.Text = "Manual fijado en " + desc + (level == 64 ? " (rampa por Nivel 7 hasta >=3900 RPM)." : ".");
+                            _lblStatus.Text = "Manual fijado en " + desc + (level == 64 ? " (0x40 Disengaged - toma ~5-15s acelerar al 100%)." : ".");
                         }
                         else
                         {
@@ -540,8 +556,9 @@ namespace ThinkFanControl
                 }
                 try
                 {
-                    // Restores BIOS Auto (0x80), closes device handle, AND stops PawnIO kernel service!
+                    // Restores BIOS Auto (0x80), closes device handle, stops PawnIO, AND restores LITSSVC!
                     _ec.Disconnect(true, true);
+                    RestoreLitssvcIfStopped();
                     bool stillRunning = PawnIODriver.IsDriverRunning();
 
                     BeginInvokeUi(delegate
@@ -610,8 +627,38 @@ namespace ThinkFanControl
             });
         }
 
+        private void SyncLitssvcState()
+        {
+            bool shouldPause = _config.PauseLenovoThermalService &&
+                               (_mode == FanControlMode.Smart || _mode == FanControlMode.Manual);
+            if (shouldPause)
+            {
+                if (PawnIODriver.GetNamedServiceState("LITSSVC") == 4)
+                {
+                    if (PawnIODriver.TryStopNamedService("LITSSVC"))
+                    {
+                        _litssvcStoppedByUs = true;
+                    }
+                }
+            }
+            else
+            {
+                RestoreLitssvcIfStopped();
+            }
+        }
+
+        private void RestoreLitssvcIfStopped()
+        {
+            if (_litssvcStoppedByUs)
+            {
+                PawnIODriver.TryStartNamedService("LITSSVC");
+                _litssvcStoppedByUs = false;
+            }
+        }
+
         private void PollWorkerCycle()
         {
+            SyncLitssvcState();
             // Auto-reconnect watcher when disconnected: checks if PawnIO is installed (and starts it if stopped!)
             if (!_ec.IsConnected)
             {
@@ -806,6 +853,7 @@ namespace ThinkFanControl
                 _trayIcon.Dispose();
             }
             _ec.Disconnect(true, false);
+            RestoreLitssvcIfStopped();
             base.OnFormClosing(e);
         }
     }

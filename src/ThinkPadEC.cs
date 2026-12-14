@@ -419,20 +419,7 @@ namespace ThinkFanControl
         private byte ResolveEffectiveFanByte(int requestedLevel)
         {
             if (requestedLevel >= 128) return FAN_BIOS_AUTO;
-
-            if (requestedLevel == 64)
-            {
-                // TPFanCtrl2 staircase: spin up through regulated Level 7 first
-                // until RPM >= 3900 or 4 seconds at Level 7, then disengage (0x40)
-                if (_lastKnownFanCtrl == FAN_DISENGAGED) return FAN_DISENGAGED;
-                if (_lastKnownRpm >= 3900) return FAN_DISENGAGED;
-                if (_lastKnownFanCtrl == 7 && _level7StartMs != 0 && (Environment.TickCount - _level7StartMs) >= 4000)
-                {
-                    return FAN_DISENGAGED;
-                }
-                return 7;
-            }
-
+            if (requestedLevel >= 64) return FAN_DISENGAGED;
             if (requestedLevel < 0) return 0;
             if (requestedLevel > 7) return 7;
             return (byte)requestedLevel;
@@ -441,6 +428,7 @@ namespace ThinkFanControl
         /// <summary>
         /// Ensures the EC holds the desired level without needlessly rewriting 0x2F
         /// when it is already latched at that exact byte (prevents resetting EC PWM ramp).
+        /// For MAX (64 / 0x40), kicks from stopped state with a brief 900ms Level 7 kick first.
         /// </summary>
         public bool EnsureFanLevel(int requestedLevel, byte currentEcFanByte, out bool wasOverriddenByBios)
         {
@@ -458,6 +446,13 @@ namespace ThinkFanControl
                 if (targetByte != FAN_BIOS_AUTO && (currentEcFanByte & 0x80) != 0 && (_lastKnownFanCtrl & 0x80) == 0)
                 {
                     wasOverriddenByBios = true;
+                }
+
+                // If jumping straight from stopped fan (0 RPM) to Disengaged (0x40), give a 900ms regulated kick at 7 first
+                if (targetByte == FAN_DISENGAGED && _lastKnownRpm < 800 && currentEcFanByte == 0)
+                {
+                    SetFanByteConfirmed(7);
+                    Thread.Sleep(900);
                 }
 
                 return SetFanByteConfirmed(targetByte);
@@ -479,6 +474,11 @@ namespace ThinkFanControl
             {
                 if (!_driver.IsOpen) return false;
                 byte targetByte = ResolveEffectiveFanByte(requestedLevel);
+                if (targetByte == FAN_DISENGAGED && _lastKnownRpm < 800)
+                {
+                    SetFanByteConfirmed(7);
+                    Thread.Sleep(900);
+                }
                 return SetFanByteConfirmed(targetByte);
             }
         }
@@ -575,11 +575,11 @@ namespace ThinkFanControl
 
         public static string DescribeFanByte(byte b)
         {
-            if ((b & 0x80) != 0) return "BIOS Auto";
-            if ((b & 0x40) != 0) return "MAX (64)";
+            if ((b & 0x80) != 0) return string.Format("BIOS (0x{0:X2})", b);
+            if ((b & 0x40) != 0) return string.Format("MAX (0x{0:X2})", b);
             int lvl = b & 0x3F;
-            if (lvl == 0) return "Nivel 0 (Off)";
-            return "Nivel " + lvl;
+            if (lvl == 0) return "Off (0x00)";
+            return string.Format("Nivel {0} (0x{1:X2})", lvl, b);
         }
 
         public void Dispose()

@@ -31,6 +31,7 @@ namespace ThinkFanControl
         public int HysteresisC { get; set; }
         public int PollIntervalMs { get; set; }
         public int EmergencyBiosTempC { get; set; }
+        public bool PauseLenovoThermalService { get; set; }
         public List<FanCurveStep> SmartCurve { get; set; }
 
         public AppConfig()
@@ -38,8 +39,9 @@ namespace ThinkFanControl
             DefaultMode = FanControlMode.Smart;
             ManualLevel = 4;
             HysteresisC = 4;
-            PollIntervalMs = 2000;
+            PollIntervalMs = 1000;
             EmergencyBiosTempC = 95;
+            PauseLenovoThermalService = true;
             SmartCurve = CreateBalancedL490Preset();
         }
 
@@ -131,6 +133,11 @@ namespace ThinkFanControl
                         int n;
                         if (int.TryParse(v, out n) && n >= 80 && n <= 105) cfg.EmergencyBiosTempC = n;
                     }
+                    else if (k.Equals("PauseLenovoThermalService", StringComparison.OrdinalIgnoreCase))
+                    {
+                        bool b;
+                        if (bool.TryParse(v, out b)) cfg.PauseLenovoThermalService = b;
+                    }
                     else if (k.Equals("Level", StringComparison.OrdinalIgnoreCase))
                     {
                         string[] parts = v.Split(new char[] { ',', ' ' }, StringSplitOptions.RemoveEmptyEntries);
@@ -185,6 +192,7 @@ namespace ThinkFanControl
                 lines.Add("HysteresisC=" + HysteresisC);
                 lines.Add("PollIntervalMs=" + PollIntervalMs);
                 lines.Add("EmergencyBiosTempC=" + EmergencyBiosTempC);
+                lines.Add("PauseLenovoThermalService=" + PauseLenovoThermalService);
                 lines.Add("# Curva Smart: Level=TempC,Nivel (0-7 o 64=Max)");
                 foreach (FanCurveStep s in SmartCurve)
                 {
