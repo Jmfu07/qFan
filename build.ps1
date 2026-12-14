@@ -17,6 +17,7 @@ $sources = @(
     (Join-Path $root 'src\PawnIODriver.cs'),
     (Join-Path $root 'src\ThinkPadEC.cs'),
     (Join-Path $root 'src\Config.cs'),
+    (Join-Path $root 'src\FanCurveControl.cs'),
     (Join-Path $root 'src\MainForm.cs'),
     (Join-Path $root 'src\Program.cs')
 )

@@ -15,7 +15,7 @@ namespace ThinkFanControl
     public sealed class FanCurveStep
     {
         public int TempC { get; set; }
-        public int Level { get; set; }
+        public int Level { get; set; } // 0..7 or 64 (Disengaged MAX)
 
         public FanCurveStep(int tempC, int level)
         {
@@ -36,19 +36,49 @@ namespace ThinkFanControl
         public AppConfig()
         {
             DefaultMode = FanControlMode.Smart;
-            ManualLevel = 3;
-            HysteresisC = 3;
+            ManualLevel = 4;
+            HysteresisC = 4;
             PollIntervalMs = 2000;
-            EmergencyBiosTempC = 92;
-            SmartCurve = new List<FanCurveStep>
+            EmergencyBiosTempC = 95;
+            SmartCurve = CreateBalancedL490Preset();
+        }
+
+        public static List<FanCurveStep> CreateSilentPreset()
+        {
+            return new List<FanCurveStep>
+            {
+                new FanCurveStep(48, 0),
+                new FanCurveStep(58, 1),
+                new FanCurveStep(66, 2),
+                new FanCurveStep(74, 4),
+                new FanCurveStep(82, 7),
+                new FanCurveStep(90, 64)
+            };
+        }
+
+        public static List<FanCurveStep> CreateBalancedL490Preset()
+        {
+            return new List<FanCurveStep>
             {
                 new FanCurveStep(45, 0),
-                new FanCurveStep(55, 1),
-                new FanCurveStep(62, 2),
-                new FanCurveStep(68, 3),
-                new FanCurveStep(74, 5),
-                new FanCurveStep(80, 7),
-                new FanCurveStep(88, 64)
+                new FanCurveStep(54, 1),
+                new FanCurveStep(61, 2),
+                new FanCurveStep(67, 4),
+                new FanCurveStep(73, 6),
+                new FanCurveStep(79, 7),
+                new FanCurveStep(86, 64)
+            };
+        }
+
+        public static List<FanCurveStep> CreateGamingTurboPreset()
+        {
+            return new List<FanCurveStep>
+            {
+                new FanCurveStep(40, 1),
+                new FanCurveStep(50, 3),
+                new FanCurveStep(58, 5),
+                new FanCurveStep(65, 7),
+                new FanCurveStep(75, 64)
             };
         }
 
@@ -84,22 +114,22 @@ namespace ThinkFanControl
                     else if (k.Equals("ManualLevel", StringComparison.OrdinalIgnoreCase))
                     {
                         int n;
-                        if (int.TryParse(v, out n)) cfg.ManualLevel = n;
+                        if (int.TryParse(v, out n)) cfg.ManualLevel = NormalizeLevel(n);
                     }
                     else if (k.Equals("HysteresisC", StringComparison.OrdinalIgnoreCase))
                     {
                         int n;
-                        if (int.TryParse(v, out n) && n >= 0 && n <= 15) cfg.HysteresisC = n;
+                        if (int.TryParse(v, out n) && n >= 1 && n <= 12) cfg.HysteresisC = n;
                     }
                     else if (k.Equals("PollIntervalMs", StringComparison.OrdinalIgnoreCase))
                     {
                         int n;
-                        if (int.TryParse(v, out n) && n >= 500 && n <= 10000) cfg.PollIntervalMs = n;
+                        if (int.TryParse(v, out n) && n >= 1000 && n <= 10000) cfg.PollIntervalMs = n;
                     }
                     else if (k.Equals("EmergencyBiosTempC", StringComparison.OrdinalIgnoreCase))
                     {
                         int n;
-                        if (int.TryParse(v, out n) && n >= 75 && n <= 100) cfg.EmergencyBiosTempC = n;
+                        if (int.TryParse(v, out n) && n >= 80 && n <= 105) cfg.EmergencyBiosTempC = n;
                     }
                     else if (k.Equals("Level", StringComparison.OrdinalIgnoreCase))
                     {
@@ -107,12 +137,13 @@ namespace ThinkFanControl
                         int t, l;
                         if (parts.Length >= 2 && int.TryParse(parts[0], out t) && int.TryParse(parts[1], out l))
                         {
-                            loadedCurve.Add(new FanCurveStep(t, l));
+                            t = Math.Max(30, Math.Min(98, t));
+                            loadedCurve.Add(new FanCurveStep(t, NormalizeLevel(l)));
                         }
                     }
                 }
 
-                if (loadedCurve.Count > 0)
+                if (loadedCurve.Count >= 2)
                 {
                     loadedCurve.Sort(delegate(FanCurveStep a, FanCurveStep b) { return a.TempC.CompareTo(b.TempC); });
                     cfg.SmartCurve = loadedCurve;
@@ -121,6 +152,26 @@ namespace ThinkFanControl
             catch { }
 
             return cfg;
+        }
+
+        public static int NormalizeLevel(int lvl)
+        {
+            if (lvl >= 64) return 64;
+            if (lvl < 0) return 0;
+            if (lvl > 7) return 7;
+            return lvl;
+        }
+
+        public static int LevelToOrder(int lvl)
+        {
+            return (lvl >= 64) ? 8 : Math.Max(0, Math.Min(7, lvl));
+        }
+
+        public static int OrderToLevel(int order)
+        {
+            if (order >= 8) return 64;
+            if (order < 0) return 0;
+            return order;
         }
 
         public void Save()
@@ -145,27 +196,47 @@ namespace ThinkFanControl
         }
 
         /// <summary>
-        /// Evaluates target fan level with hysteresis so the fan doesn't oscillate.
+        /// Evaluates target fan level with asymmetric cool-down hysteresis
+        /// (modeled on TPFanCtrl2 SmartControl) so the fan never hunts up/down.
         /// </summary>
         public int EvaluateSmartLevel(int currentTempC, int previousLevel)
         {
             if (SmartCurve == null || SmartCurve.Count == 0) return 3;
 
-            int desiredUp = 0;
+            int prevOrder = LevelToOrder(previousLevel);
+
+            // 1. Check upward ramp: immediate threshold match
+            int upOrder = LevelToOrder(SmartCurve[0].Level);
+            if (currentTempC < SmartCurve[0].TempC)
+            {
+                upOrder = 0;
+            }
             foreach (FanCurveStep step in SmartCurve)
             {
-                if (currentTempC >= step.TempC) desiredUp = step.Level;
+                if (currentTempC >= step.TempC)
+                {
+                    int stepOrd = LevelToOrder(step.Level);
+                    if (stepOrd > upOrder) upOrder = stepOrd;
+                }
             }
 
-            if (desiredUp >= previousLevel) return desiredUp;
+            if (upOrder >= prevOrder)
+            {
+                return OrderToLevel(upOrder);
+            }
 
-            // Stepping down requires temp to drop below threshold - HysteresisC
-            int desiredDown = 0;
+            // 2. Downward ramp: must cool below (step.TempC - HysteresisC) to drop below that step
+            int downOrder = 0;
             foreach (FanCurveStep step in SmartCurve)
             {
-                if (currentTempC >= (step.TempC - HysteresisC)) desiredDown = step.Level;
+                if (currentTempC > (step.TempC - HysteresisC))
+                {
+                    int stepOrd = LevelToOrder(step.Level);
+                    if (stepOrd > downOrder) downOrder = stepOrd;
+                }
             }
-            return Math.Min(previousLevel, desiredDown);
+
+            return OrderToLevel(Math.Min(prevOrder, downOrder));
         }
     }
 }

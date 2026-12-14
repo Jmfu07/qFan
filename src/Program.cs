@@ -60,7 +60,7 @@ namespace ThinkFanControl
                 if (_globalEc != null && _globalEc.IsConnected)
                 {
                     _globalEc.SetBiosAuto();
-                    _globalEc.Disconnect(false);
+                    _globalEc.Disconnect(false, false);
                 }
             }
             catch { }
