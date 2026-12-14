@@ -1,0 +1,5 @@
+bin/
+*.ini
+*.user
+*.suo
+.vs/
