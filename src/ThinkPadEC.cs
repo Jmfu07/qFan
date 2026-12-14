@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Threading;
 
@@ -22,8 +23,8 @@ namespace ThinkFanControl
 
     /// <summary>
     /// ThinkPad Embedded Controller interface over PawnIO.
-    /// Automatically uses LpcThinkpadEC (0x1600/0x1604) when supported,
-    /// falling back to standard LpcACPIEC (0x62/0x66).
+    /// Uses LpcACPIEC (0x62/0x66 - same ports as TVicPort) first for maximum
+    /// stability on L490/T-series, with fallback to LpcThinkpadEC (0x1600/0x1604).
     /// </summary>
     public sealed class ThinkPadEC : IDisposable
     {
@@ -41,6 +42,9 @@ namespace ThinkFanControl
         private const byte EC_CMD_WRITE = 0x81;
         private const byte EC_STAT_OBF  = 0x01; // Output Buffer Full
         private const byte EC_STAT_IBF  = 0x02; // Input Buffer Full
+
+        private const int EC_TIMEOUT_MS = 100;
+        private const int EC_MAX_RETRIES = 3;
 
         private static readonly KeyValuePair<string, byte>[] SensorMap = new KeyValuePair<string, byte>[]
         {
@@ -76,8 +80,8 @@ namespace ThinkFanControl
                 Disconnect(false);
 
                 string modulesDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "modules");
-                string tpMod = Path.Combine(modulesDir, "LpcThinkpadEC.bin");
                 string acpiMod = Path.Combine(modulesDir, "LpcACPIEC.bin");
+                string tpMod = Path.Combine(modulesDir, "LpcThinkpadEC.bin");
 
                 // Acquire or create standard ACPI EC global mutex
                 try
@@ -90,7 +94,23 @@ namespace ThinkFanControl
                     _ecMutex = null;
                 }
 
-                // 1. Try ThinkPad dedicated secondary EC window (0x1600/0x1604) first
+                // 1. Primary: standard ACPI EC (0x62/0x66 - exact ports used by TVicPort/TPFanControl)
+                if (File.Exists(acpiMod) && _driver.OpenAndLoadModule(acpiMod))
+                {
+                    _dataPort = 0x62;
+                    _cmdPort = 0x66;
+                    byte testReg;
+                    if (ReadEcByte(REG_FAN_CONTROL, out testReg))
+                    {
+                        IsConnected = true;
+                        ActiveBackend = "PawnIO (LpcACPIEC 0x62/0x66)";
+                        LastError = null;
+                        return true;
+                    }
+                    _driver.CloseHandle();
+                }
+
+                // 2. Fallback: ThinkPad secondary EC window (0x1600/0x1604)
                 if (File.Exists(tpMod) && _driver.OpenAndLoadModule(tpMod))
                 {
                     _dataPort = 0x1600;
@@ -103,23 +123,7 @@ namespace ThinkFanControl
                         LastError = null;
                         return true;
                     }
-                    _driver.CloseHandle();
-                }
-
-                // 2. Fallback to standard ACPI EC (0x62/0x66)
-                if (_driver.OpenAndLoadModule(acpiMod))
-                {
-                    _dataPort = 0x62;
-                    _cmdPort = 0x66;
-                    byte testReg;
-                    if (ReadEcByte(REG_FAN_CONTROL, out testReg))
-                    {
-                        IsConnected = true;
-                        ActiveBackend = "PawnIO (LpcACPIEC 0x62/0x66)";
-                        LastError = null;
-                        return true;
-                    }
-                    LastError = "No se pudo leer el EC de ThinkPad en puertos 0x62/0x66.";
+                    LastError = "No se pudo leer el EC de ThinkPad en 0x62/0x66 ni 0x1600/0x1604.";
                     _driver.CloseHandle();
                 }
                 else
@@ -159,7 +163,7 @@ namespace ThinkFanControl
             if (_ecMutex == null) return true;
             try
             {
-                return _ecMutex.WaitOne(200);
+                return _ecMutex.WaitOne(500);
             }
             catch (AbandonedMutexException)
             {
@@ -177,26 +181,40 @@ namespace ThinkFanControl
             try { _ecMutex.ReleaseMutex(); } catch { }
         }
 
+        private void DrainObf()
+        {
+            for (int i = 0; i < 8; i++)
+            {
+                byte st;
+                if (!_driver.ReadPortByte(_cmdPort, out st)) break;
+                if ((st & EC_STAT_OBF) == 0) break;
+                byte dummy;
+                _driver.ReadPortByte(_dataPort, out dummy);
+            }
+        }
+
         private bool WaitIbfClear()
         {
-            for (int i = 0; i < 400; i++)
+            Stopwatch sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < EC_TIMEOUT_MS)
             {
                 byte st;
                 if (!_driver.ReadPortByte(_cmdPort, out st)) return false;
                 if ((st & EC_STAT_IBF) == 0) return true;
-                Thread.SpinWait(50);
+                Thread.SpinWait(200);
             }
             return false;
         }
 
         private bool WaitObfSet()
         {
-            for (int i = 0; i < 400; i++)
+            Stopwatch sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < EC_TIMEOUT_MS)
             {
                 byte st;
                 if (!_driver.ReadPortByte(_cmdPort, out st)) return false;
                 if ((st & EC_STAT_OBF) != 0) return true;
-                Thread.SpinWait(50);
+                Thread.SpinWait(200);
             }
             return false;
         }
@@ -204,39 +222,59 @@ namespace ThinkFanControl
         public bool ReadEcByte(byte reg, out byte value)
         {
             value = 0;
-            if (!AcquireEcMutex()) return false;
-            try
+            for (int attempt = 0; attempt < EC_MAX_RETRIES; attempt++)
             {
-                if (!WaitIbfClear()) return false;
-                if (!_driver.WritePortByte(_cmdPort, EC_CMD_READ)) return false;
-                if (!WaitIbfClear()) return false;
-                if (!_driver.WritePortByte(_dataPort, reg)) return false;
-                if (!WaitObfSet()) return false;
-                return _driver.ReadPortByte(_dataPort, out value);
+                if (!AcquireEcMutex())
+                {
+                    Thread.Sleep(5);
+                    continue;
+                }
+                try
+                {
+                    DrainObf();
+                    if (!WaitIbfClear()) continue;
+                    if (!_driver.WritePortByte(_cmdPort, EC_CMD_READ)) continue;
+                    if (!WaitIbfClear()) continue;
+                    if (!_driver.WritePortByte(_dataPort, reg)) continue;
+                    if (!WaitObfSet()) continue;
+                    if (_driver.ReadPortByte(_dataPort, out value)) return true;
+                }
+                finally
+                {
+                    ReleaseEcMutex();
+                }
+                Thread.Sleep(5);
             }
-            finally
-            {
-                ReleaseEcMutex();
-            }
+            return false;
         }
 
         public bool WriteEcByte(byte reg, byte value)
         {
-            if (!AcquireEcMutex()) return false;
-            try
+            for (int attempt = 0; attempt < EC_MAX_RETRIES; attempt++)
             {
-                if (!WaitIbfClear()) return false;
-                if (!_driver.WritePortByte(_cmdPort, EC_CMD_WRITE)) return false;
-                if (!WaitIbfClear()) return false;
-                if (!_driver.WritePortByte(_dataPort, reg)) return false;
-                if (!WaitIbfClear()) return false;
-                if (!_driver.WritePortByte(_dataPort, value)) return false;
-                return WaitIbfClear();
+                if (!AcquireEcMutex())
+                {
+                    Thread.Sleep(5);
+                    continue;
+                }
+                try
+                {
+                    DrainObf();
+                    if (!WaitIbfClear()) continue;
+                    if (!_driver.WritePortByte(_cmdPort, EC_CMD_WRITE)) continue;
+                    if (!WaitIbfClear()) continue;
+                    if (!_driver.WritePortByte(_dataPort, reg)) continue;
+                    if (!WaitIbfClear()) continue;
+                    if (!_driver.WritePortByte(_dataPort, value)) continue;
+                    if (WaitIbfClear()) return true;
+                }
+                finally
+                {
+                    ReleaseEcMutex();
+                }
+                Thread.Sleep(5);
             }
-            finally
-            {
-                ReleaseEcMutex();
-            }
+            return false;
         }
 
         public EcSnapshot ReadSnapshot()
@@ -253,7 +291,8 @@ namespace ThinkFanControl
                 byte lo, hi;
                 if (ReadEcByte(REG_FAN_RPM_LO, out lo) && ReadEcByte(REG_FAN_RPM_HI, out hi))
                 {
-                    snap.FanRpm = (hi << 8) | lo;
+                    int rpm = (hi << 8) | lo;
+                    if (rpm >= 0 && rpm <= 12000) snap.FanRpm = rpm;
                 }
 
                 int maxT = 0;
@@ -263,7 +302,7 @@ namespace ThinkFanControl
                     if (ReadEcByte(kv.Value, out raw))
                     {
                         // 0x00, 0x80 (-128), and 0xFF mean inactive sensor on ThinkPad EC
-                        if (raw > 5 && raw < 125)
+                        if (raw > 10 && raw < 120)
                         {
                             snap.Sensors[kv.Key] = raw;
                             if (kv.Key == "CPU") snap.CpuTempC = raw;
@@ -298,7 +337,14 @@ namespace ThinkFanControl
                 else if (level > 7) val = 7;
                 else val = (byte)level;
 
-                return WriteEcByte(REG_FAN_CONTROL, val);
+                // Write and verify readback once if needed
+                if (!WriteEcByte(REG_FAN_CONTROL, val)) return false;
+                byte verify;
+                if (ReadEcByte(REG_FAN_CONTROL, out verify) && verify != val)
+                {
+                    WriteEcByte(REG_FAN_CONTROL, val);
+                }
+                return true;
             }
         }
 

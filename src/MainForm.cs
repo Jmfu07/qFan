@@ -16,6 +16,9 @@ namespace ThinkFanControl
 
         private FanControlMode _mode;
         private int _lastSmartLevel = 1;
+        private int _pendingSmartLevel = -1;
+        private int _pendingSmartTicks = 0;
+        private int _biosOverrideCount = 0;
         private bool _reallyExiting = false;
 
         // UI Controls
@@ -425,8 +428,33 @@ namespace ThinkFanControl
                 else if (currentMaxTemp > 0)
                 {
                     int target = _config.EvaluateSmartLevel(currentMaxTemp, _lastSmartLevel);
-                    _lastSmartLevel = target;
-                    _ec.SetManualLevel(target);
+                    if (target != _lastSmartLevel)
+                    {
+                        if (target == _pendingSmartLevel)
+                        {
+                            _pendingSmartTicks++;
+                        }
+                        else
+                        {
+                            _pendingSmartLevel = target;
+                            _pendingSmartTicks = 1;
+                        }
+
+                        // Debounce: 2 ticks to step UP, 3 ticks to step DOWN (prevents fan hunting)
+                        int requiredTicks = (target > _lastSmartLevel) ? 2 : 3;
+                        if (_pendingSmartTicks >= requiredTicks)
+                        {
+                            _lastSmartLevel = target;
+                            _pendingSmartLevel = -1;
+                            _pendingSmartTicks = 0;
+                        }
+                    }
+                    else
+                    {
+                        _pendingSmartLevel = -1;
+                        _pendingSmartTicks = 0;
+                    }
+                    _ec.SetManualLevel(_lastSmartLevel);
                 }
             }
         }
@@ -440,6 +468,20 @@ namespace ThinkFanControl
             {
                 _lblStatus.Text = "Lectura EC omitida (reintentando en el siguiente ciclo)...";
                 return;
+            }
+
+            // Detect if Lenovo Intelligent Thermal Solution (LITSSVC) or BIOS reset 0x2F back to 0x80
+            if ((_mode == FanControlMode.Manual || _mode == FanControlMode.Smart) && (snap.FanControlByte & 0x80) != 0)
+            {
+                _biosOverrideCount++;
+                if (_biosOverrideCount >= 2)
+                {
+                    _lblStatus.Text = "Aviso: el BIOS o Lenovo Thermal Service (LITSSVC) esta reiniciando el ventilador.";
+                }
+            }
+            else
+            {
+                _biosOverrideCount = 0;
             }
 
             ApplyCurrentModeToEc(snap.MaxTempC);
