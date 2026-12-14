@@ -1,6 +1,10 @@
 # qFan
 
-Controlador moderno de ventilador para **Lenovo ThinkPad** (probado y diseñado para **ThinkPad L490** y compatible con series T, X, L, P, W) que reemplaza al antiguo `TVicPort.sys` / `WinRing0.sys` usando **PawnIO** (driver firmado por Microsoft WHQL) y sus módulos oficiales firmados (`LpcThinkpadEC.bin` y `LpcACPIEC.bin`).
+Controlador moderno de ventilador para **Lenovo ThinkPad** (diseñado para **ThinkPad L490** y compatible con series T, X, L, P, W) que reemplaza al antiguo `TVicPort.sys` / `WinRing0.sys` usando **PawnIO** (driver firmado por Microsoft WHQL) y sus módulos oficiales firmados (`LpcThinkpadEC.bin` y `LpcACPIEC.bin`).
+
+## Instalación rápida (1 clic)
+1. Haz doble clic en **`Instalar_qFan.bat`**.
+2. El instalador descargará e instalará automáticamente el driver oficial **PawnIO (WHQL)** desde GitHub, compilará `bin\qFan.exe` (sin necesitar Visual Studio ni .NET SDK) y te preguntará si deseas abrirlo.
 
 ## Características
 * **Sin `TVicPort` ni `WinRing0`:** usa los módulos oficiales firmados de `namazso/PawnIO.Modules` v0.2.12:
@@ -10,12 +14,7 @@ Controlador moderno de ventilador para **Lenovo ThinkPad** (probado y diseñado 
 * **Seguridad térmica integrada:** devuelve automáticamente el ventilador a `BIOS Auto` al cerrar la app, al suspender el equipo o si la temperatura supera `EmergencyBiosTempC` (92 °C por defecto).
 * **Bandeja del sistema (System Tray):** al cerrar la ventana se minimiza a la bandeja; para salir por completo usa *Clic derecho → Salir (Restaurar BIOS)*.
 
-## Requisitos en tu ThinkPad L490
-1. Instala el driver oficial **PawnIO** (firmado WHQL) desde [https://pawnio.eu/](https://pawnio.eu/) (`PawnIO_setup.exe`).
-2. Ejecuta `bin\qFan.exe` (pedirá permisos de Administrador automáticamente).
-3. Asegúrate de mantener la carpeta `bin\modules\` junto a `qFan.exe`.
-
-## Compilar desde código fuente
+## Compilar manualmente
 No requiere Visual Studio ni .NET SDK externo (usa el compilador de C# incluido en Windows):
 ```powershell
 .\build.ps1
