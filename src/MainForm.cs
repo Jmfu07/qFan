@@ -734,6 +734,7 @@ namespace ThinkFanControl
                     }
                     SyncLitssvcState();
                     bool ok = _ec.SetManualLevelImmediate(level);
+                    Thread.Sleep(25);
                     EcSnapshot snap = _ec.ReadSnapshot();
                     BeginInvokeUi(delegate
                     {
@@ -1135,9 +1136,13 @@ namespace ThinkFanControl
                 {
                     TriggerConsecutiveEcErrorFailSafe(readErr);
                 }
-                else
+                else if (_consecutiveEcErrors >= 2)
                 {
-                    BeginInvokeUi(delegate { _lblStatus.Text = readErr; });
+                    BeginInvokeUi(delegate
+                    {
+                        _lblStatus.ForeColor = AccentAmber;
+                        _lblStatus.Text = readErr;
+                    });
                 }
                 return;
             }
@@ -1276,6 +1281,12 @@ namespace ThinkFanControl
                 {
                     _lblStatus.ForeColor = AccentAmber;
                     _lblStatus.Text = statusWarn;
+                }
+                else if (snap.Valid && thermalFailSafeMsg == null && !_batteryLockoutActive && !_displaySleepPaused &&
+                         _lblStatus.Text != null && _lblStatus.Text.IndexOf("sin lectura", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    _lblStatus.ForeColor = TextMuted;
+                    _lblStatus.Text = "Monitoreo activo (" + _ec.Profile.DisplayModel + ") - Modo " + _mode + ".";
                 }
             });
         }

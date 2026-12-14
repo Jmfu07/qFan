@@ -816,42 +816,44 @@ namespace ThinkFanControl
                     if (i != 0 && _sensorKnownDead[i] && !rescanDeadSlots) continue;
 
                     byte addr = (i < 8) ? (byte)(REG_TEMP0 + i) : (byte)(REG_TEMP1 + (i - 8));
-                    byte raw1;
-                    bool r;
-                    if (!ReadEcByteAtomic(addr, out raw1, out r)) continue;
+                    bool isCriticalSensor = (i == 0 || _sensorPrev[i] > 0);
+                    int maxSensorAttempts = isCriticalSensor ? 3 : 1;
 
-                    if (raw1 == 0x00 || raw1 == 0x80 || raw1 == 0xFF)
+                    byte raw1 = 0;
+                    bool gotValidByte = false;
+                    bool r;
+
+                    for (int attempt = 0; attempt < maxSensorAttempts; attempt++)
                     {
-                        // If this sensor is CPU (0x78) or was previously alive, retry once after 5ms
-                        // in case acpi.sys transiently collided on 0x62/0x66
-                        if (i == 0 || _sensorPrev[i] > 0)
+                        if (ReadEcByteAtomic(addr, out raw1, out r) &&
+                            raw1 != 0x00 && raw1 != 0x80 && raw1 != 0xFF &&
+                            raw1 > 5 && raw1 < 118)
                         {
-                            Thread.Sleep(5);
-                            byte rawRetry;
-                            if (ReadEcByteAtomic(addr, out rawRetry, out r) &&
-                                rawRetry != 0x00 && rawRetry != 0x80 && rawRetry != 0xFF)
-                            {
-                                raw1 = rawRetry;
-                            }
-                            else
-                            {
-                                continue;
-                            }
+                            gotValidByte = true;
+                            break;
                         }
-                        else
+
+                        if (attempt + 1 < maxSensorAttempts)
+                        {
+                            Thread.Sleep(12);
+                        }
+                    }
+
+                    if (!gotValidByte)
+                    {
+                        if (!isCriticalSensor && (raw1 == 0x00 || raw1 == 0x80 || raw1 == 0xFF))
                         {
                             _sensorDeadStreak[i]++;
                             if (_sensorDeadStreak[i] >= 3)
                             {
                                 _sensorKnownDead[i] = true;
                             }
-                            continue;
                         }
+                        continue;
                     }
 
                     _sensorDeadStreak[i] = 0;
                     _sensorKnownDead[i] = false;
-                    if (raw1 >= 118 || raw1 <= 5) continue;
 
                     // Only perform a 2nd verification read if temperature jumped > 6 C from previous cycle
                     int prev = _sensorPrev[i];
