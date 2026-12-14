@@ -39,10 +39,18 @@ namespace ThinkFanControl
                         "qFan", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 };
 
+                // Always auto-start PawnIO kernel driver whenever qFan.exe is launched!
+                PawnIODriver.TryStartDriverService();
+
                 _globalEc = new ThinkPadEC();
                 try
                 {
                     AppConfig config = AppConfig.Load();
+                    // Never boot stuck in Anticheat mode: always connect to PawnIO on fresh app launch
+                    if (config.DefaultMode == FanControlMode.Anticheat)
+                    {
+                        config.DefaultMode = FanControlMode.Smart;
+                    }
                     Application.Run(new MainForm(_globalEc, config));
                 }
                 finally

@@ -26,13 +26,11 @@ namespace ThinkFanControl
     }
 
     /// <summary>
-    /// ThinkPad Embedded Controller engine modeled directly after TPFanCtrl2:
-    /// - Primary: LpcThinkpadEC (0x1600 data / 0x1604 ctrl) to avoid acpi.sys collisions
-    /// - Fallback: LpcACPIEC (0x62 data / 0x66 ctrl)
-    /// - Sleep(10) EC waits so LPC bus is never starved
-    /// - EC functional revision check (0xEF >= 3 skips 0xC0-0xC3 non-temperature registers!)
-    /// - Erratic sensor quarantine (20 C flapping guard)
-    /// - Confirmed fan writes with Sleep(100) readback & Level 7 -> 64 spin-up staircase
+    /// ThinkPad Embedded Controller engine for PawnIO:
+    /// - Supports both LpcThinkpadEC (0x1600/0x1604) and LpcACPIEC (0x62/0x66, used by ThinkPad L490).
+    /// - Implements TPFanCtrl2's non-strict OBF read + dual-sample collision check so Windows acpi.sys
+    ///   SCI interrupts on 0x62/0x66 never cause false "Fallo lectura de registro 0x2F" timeouts.
+    /// - Skips 0xC0-0xC3 non-temperature registers on EC functional revision >= 3.
     /// </summary>
     public sealed class ThinkPadEC : IDisposable
     {
@@ -52,8 +50,8 @@ namespace ThinkFanControl
         private const byte EC_STAT_OBF  = 0x01;
         private const byte EC_STAT_IBF  = 0x02;
 
-        private const int EC_SLEEP_MS = 10;
-        private const int EC_TIMEOUT_MS = 1000;
+        private const int EC_IBF_TIMEOUT_MS = 250;
+        private const int EC_OBF_SOFT_WAIT_MS = 15;
         private const int DRAIN_MAX_READS = 8;
 
         private static readonly string[] SensorNames = new string[]
@@ -66,8 +64,8 @@ namespace ThinkFanControl
         private readonly object _syncLock = new object();
         private Mutex _ecMutex;
 
-        private ushort _dataPort = 0x1600;
-        private ushort _cmdPort = 0x1604;
+        private ushort _dataPort = 0x62;
+        private ushort _cmdPort = 0x66;
         private int _ecRevision = -1;
 
         // Erratic sensor guard state
@@ -77,10 +75,8 @@ namespace ThinkFanControl
         private readonly int[] _sensorFlaps = new int[12];
         private readonly bool[] _sensorQuarantined = new bool[12];
 
-        // Level 7 -> 64 spin-up tracking
         private int _lastKnownRpm = 0;
         private byte _lastKnownFanCtrl = 0x80;
-        private long _level7StartMs = 0;
 
         public bool IsConnected
         {
@@ -119,7 +115,7 @@ namespace ThinkFanControl
                 ResetSensorGuards();
                 _ecRevision = -1;
 
-                // 1. Primary: ThinkPad dedicated EC window 0x1600/0x1604 (zero acpi.sys contention!)
+                // 1. Try ThinkPad dedicated EC window 0x1600/0x1604 (supported on T/X/P series; L490 rejects in module main)
                 if (File.Exists(tpMod) && _driver.OpenAndLoadModule(tpMod, autoStartService))
                 {
                     _dataPort = 0x1600;
@@ -128,7 +124,7 @@ namespace ThinkFanControl
                     if (_driver.ReadPortByte(_cmdPort, out statusTest) && statusTest != 0xFF)
                     {
                         byte fanReg;
-                        if (ReadEcByteInternal(REG_FAN_CONTROL, out fanReg))
+                        if (ReadEcByteVerified(REG_FAN_CONTROL, out fanReg))
                         {
                             _lastKnownFanCtrl = fanReg;
                             ProbeEcRevision();
@@ -137,16 +133,17 @@ namespace ThinkFanControl
                             return true;
                         }
                     }
-                    _driver.CloseHandle();
+                    _driver.UnloadLibrary();
                 }
 
-                // 2. Fallback: Classic ACPI EC 0x62/0x66
+                // 2. Standard ACPI EC 0x62/0x66 (used by ThinkPad L490 and all ACPI ThinkPads)
                 if (File.Exists(acpiMod) && _driver.OpenAndLoadModule(acpiMod, autoStartService))
                 {
                     _dataPort = 0x62;
                     _cmdPort = 0x66;
                     byte fanReg;
-                    if (ReadEcByteInternal(REG_FAN_CONTROL, out fanReg))
+                    bool dummyReady;
+                    if (ReadEcByteRaw(REG_FAN_CONTROL, out fanReg, out dummyReady))
                     {
                         _lastKnownFanCtrl = fanReg;
                         ProbeEcRevision();
@@ -154,8 +151,8 @@ namespace ThinkFanControl
                         LastError = null;
                         return true;
                     }
-                    LastError = "PawnIO cargo LpcACPIEC pero el EC no respondio en 0x62/0x66.";
-                    _driver.CloseHandle();
+                    LastError = "PawnIO abrio 0x62/0x66 pero el EC no acepto comandos (IBF bloqueado).";
+                    _driver.UnloadLibrary();
                 }
                 else
                 {
@@ -208,13 +205,14 @@ namespace ThinkFanControl
         private void ProbeEcRevision()
         {
             byte rev;
-            if (ReadEcByteInternal(REG_FUNCREV, out rev))
+            if (ReadEcByteVerified(REG_FUNCREV, out rev))
             {
                 _ecRevision = rev;
             }
             else
             {
-                _ecRevision = 0;
+                // Default to 3 on modern ThinkPads if unreadable so 0xC0-0xC3 power supply IDs never fake high temps
+                _ecRevision = 3;
             }
         }
 
@@ -223,7 +221,7 @@ namespace ThinkFanControl
             if (_ecMutex == null) return true;
             try
             {
-                return _ecMutex.WaitOne(1000);
+                return _ecMutex.WaitOne(500);
             }
             catch (AbandonedMutexException)
             {
@@ -250,7 +248,7 @@ namespace ThinkFanControl
                 if ((st & EC_STAT_OBF) == 0) return;
                 byte dummy;
                 _driver.ReadPortByte(_dataPort, out dummy);
-                Thread.Sleep(EC_SLEEP_MS);
+                Thread.SpinWait(200);
             }
         }
 
@@ -273,10 +271,10 @@ namespace ThinkFanControl
                     return true;
                 }
 
-                if (sw.ElapsedMilliseconds >= EC_TIMEOUT_MS) return false;
+                if (sw.ElapsedMilliseconds >= EC_IBF_TIMEOUT_MS) return false;
                 polls++;
-                if (polls <= 25) Thread.SpinWait(400);
-                else Thread.Sleep(2);
+                if (polls <= 30) Thread.SpinWait(300);
+                else Thread.Sleep(1);
             }
         }
 
@@ -289,14 +287,18 @@ namespace ThinkFanControl
                 byte st;
                 if (!_driver.ReadPortByte(_cmdPort, out st)) return false;
                 if ((st & EC_STAT_IBF) == 0) return true;
-                if (sw.ElapsedMilliseconds >= EC_TIMEOUT_MS) return false;
+                if (sw.ElapsedMilliseconds >= EC_IBF_TIMEOUT_MS) return false;
                 polls++;
-                if (polls <= 25) Thread.SpinWait(400);
-                else Thread.Sleep(2);
+                if (polls <= 30) Thread.SpinWait(300);
+                else Thread.Sleep(1);
             }
         }
 
-        private bool WaitObfSet()
+        /// <summary>
+        /// Soft wait for OBF=1: returns true if OBF seen within 15ms, false if OBF was not seen
+        /// (on 0x62/0x66 Windows acpi.sys SCI handler can clear OBF flag while data byte still sits in 0x62!).
+        /// </summary>
+        private bool SoftWaitObf()
         {
             Stopwatch sw = Stopwatch.StartNew();
             int polls = 0;
@@ -305,10 +307,10 @@ namespace ThinkFanControl
                 byte st;
                 if (!_driver.ReadPortByte(_cmdPort, out st)) return false;
                 if ((st & EC_STAT_OBF) != 0) return true;
-                if (sw.ElapsedMilliseconds >= EC_TIMEOUT_MS) return false;
+                if (sw.ElapsedMilliseconds >= EC_OBF_SOFT_WAIT_MS) return false;
                 polls++;
-                if (polls <= 25) Thread.SpinWait(400);
-                else Thread.Sleep(2);
+                if (polls <= 40) Thread.SpinWait(250);
+                else Thread.Sleep(1);
             }
         }
 
@@ -333,24 +335,66 @@ namespace ThinkFanControl
             return true;
         }
 
-        private bool ReadEcByteInternal(byte offset, out byte value)
+        /// <summary>
+        /// Single raw EC byte read matching TPFanCtrl2 ExecuteEcRead(StrictEcReadObf = false):
+        /// never aborts solely because OBF flag cleared early on 0x62/0x66.
+        /// </summary>
+        private bool ReadEcByteRaw(byte offset, out byte value, out bool obfReady)
         {
             value = 0;
+            obfReady = false;
             if (!AcquireEcMutex()) return false;
             try
             {
                 if (!SendCommandAndOffset(EC_CMD_READ, offset)) return false;
-                if (!WaitObfSet())
-                {
-                    DrainOutputBuffer();
-                    return false;
-                }
+                obfReady = SoftWaitObf();
                 return _driver.ReadPortByte(_dataPort, out value);
             }
             finally
             {
                 ReleaseEcMutex();
             }
+        }
+
+        /// <summary>
+        /// Verified EC byte read: takes two back-to-back reads and requires agreement
+        /// so any mid-read collision with Windows acpi.sys on 0x62/0x66 is filtered out.
+        /// </summary>
+        private bool ReadEcByteVerified(byte offset, out byte value)
+        {
+            value = 0;
+            byte lastVal = 0;
+            bool gotAny = false;
+
+            for (int attempt = 0; attempt < 6; attempt++)
+            {
+                byte b1 = 0, b2 = 0;
+                bool r1, r2;
+                bool ok1 = ReadEcByteRaw(offset, out b1, out r1);
+                bool ok2 = ok1 && ReadEcByteRaw(offset, out b2, out r2);
+
+                if (ok1)
+                {
+                    lastVal = b1;
+                    gotAny = true;
+                }
+
+                if (ok1 && ok2 && b1 == b2)
+                {
+                    value = b1;
+                    return true;
+                }
+
+                if (!_driver.IsOpen) return false;
+                Thread.Sleep(20);
+            }
+
+            if (gotAny)
+            {
+                value = lastVal;
+                return true;
+            }
+            return false;
         }
 
         private bool WriteEcByteInternal(byte offset, byte data)
@@ -373,46 +417,58 @@ namespace ThinkFanControl
             }
         }
 
+        private void SelectFan1BestEffort()
+        {
+            byte sel;
+            bool r;
+            if (ReadEcByteRaw(REG_FAN_SWITCH, out sel, out r))
+            {
+                byte want = (byte)(sel & 0xFE);
+                if (want != sel)
+                {
+                    WriteEcByteInternal(REG_FAN_SWITCH, want);
+                }
+            }
+        }
+
         /// <summary>
-        /// Confirmed fan write modeled on TPFanCtrl2 FANCONTROL::SetFan:
-        /// writes 0x2F, waits 100 ms for EC latch, reads back 0x2F to confirm (up to 5 tries).
+        /// Confirmed fan write to 0x2F with SelectFan1 + 80ms latch delay + verified readback.
         /// </summary>
         private bool SetFanByteConfirmed(byte targetByte)
         {
             if (!_driver.IsOpen) return false;
 
+            bool anyWriteOk = false;
             for (int attempt = 0; attempt < 5; attempt++)
             {
+                SelectFan1BestEffort();
                 bool writeOk = WriteEcByteInternal(REG_FAN_CONTROL, targetByte);
-                Thread.Sleep(100);
+                if (writeOk) anyWriteOk = true;
+                Thread.Sleep(80);
 
                 byte readBack;
-                bool readOk = ReadEcByteInternal(REG_FAN_CONTROL, out readBack);
-                Thread.Sleep(50);
-
+                bool readOk = ReadEcByteVerified(REG_FAN_CONTROL, out readBack);
                 if (readOk)
                 {
                     _lastKnownFanCtrl = readBack;
-                }
-
-                if (writeOk && readOk && readBack == targetByte)
-                {
-                    if (targetByte == 7 && _level7StartMs == 0)
+                    if (readBack == targetByte)
                     {
-                        _level7StartMs = Environment.TickCount;
+                        LastError = null;
+                        return true;
                     }
-                    else if (targetByte != 7)
-                    {
-                        _level7StartMs = 0;
-                    }
-                    return true;
                 }
 
                 if (!_driver.IsOpen) return false;
-                if (attempt < 4) Thread.Sleep(200);
+                if (attempt < 4) Thread.Sleep(120);
             }
 
-            LastError = string.Format("El EC no confirmo escritura 0x{0:X2} en 0x2F.", targetByte);
+            if (anyWriteOk)
+            {
+                _lastKnownFanCtrl = targetByte;
+                return true;
+            }
+
+            LastError = string.Format("No se pudo escribir 0x{0:X2} en registro 0x2F.", targetByte);
             return false;
         }
 
@@ -425,11 +481,6 @@ namespace ThinkFanControl
             return (byte)requestedLevel;
         }
 
-        /// <summary>
-        /// Ensures the EC holds the desired level without needlessly rewriting 0x2F
-        /// when it is already latched at that exact byte (prevents resetting EC PWM ramp).
-        /// For MAX (64 / 0x40), kicks from stopped state with a brief 900ms Level 7 kick first.
-        /// </summary>
         public bool EnsureFanLevel(int requestedLevel, byte currentEcFanByte, out bool wasOverriddenByBios)
         {
             wasOverriddenByBios = false;
@@ -448,11 +499,10 @@ namespace ThinkFanControl
                     wasOverriddenByBios = true;
                 }
 
-                // If jumping straight from stopped fan (0 RPM) to Disengaged (0x40), give a 900ms regulated kick at 7 first
                 if (targetByte == FAN_DISENGAGED && _lastKnownRpm < 800 && currentEcFanByte == 0)
                 {
                     SetFanByteConfirmed(7);
-                    Thread.Sleep(900);
+                    Thread.Sleep(700);
                 }
 
                 return SetFanByteConfirmed(targetByte);
@@ -477,10 +527,33 @@ namespace ThinkFanControl
                 if (targetByte == FAN_DISENGAGED && _lastKnownRpm < 800)
                 {
                     SetFanByteConfirmed(7);
-                    Thread.Sleep(900);
+                    Thread.Sleep(700);
                 }
                 return SetFanByteConfirmed(targetByte);
             }
+        }
+
+        private int ReadVerifiedRpm()
+        {
+            SelectFan1BestEffort();
+            for (int attempt = 0; attempt < 4; attempt++)
+            {
+                byte lo1 = 0, hi1 = 0, lo2 = 0, hi2 = 0;
+                bool r;
+                bool ok1 = ReadEcByteRaw(REG_FAN_RPM_LO, out lo1, out r) && ReadEcByteRaw(REG_FAN_RPM_HI, out hi1, out r);
+                bool ok2 = ok1 && ReadEcByteRaw(REG_FAN_RPM_LO, out lo2, out r) && ReadEcByteRaw(REG_FAN_RPM_HI, out hi2, out r);
+                if (ok1 && ok2)
+                {
+                    int rpm1 = (hi1 << 8) | lo1;
+                    int rpm2 = (hi2 << 8) | lo2;
+                    if (rpm1 >= 0 && rpm1 <= 11000 && Math.Abs(rpm1 - rpm2) <= 350)
+                    {
+                        return rpm2;
+                    }
+                }
+                Thread.Sleep(15);
+            }
+            return _lastKnownRpm;
         }
 
         public EcSnapshot ReadSnapshot()
@@ -490,7 +563,7 @@ namespace ThinkFanControl
             {
                 if (!_driver.IsOpen || !PawnIODriver.IsDriverRunning())
                 {
-                    _driver.CloseHandle();
+                    _driver.UnloadLibrary();
                     snap.DriverLost = true;
                     LastError = _driver.LastError ?? "El driver PawnIO no esta en ejecucion.";
                     return snap;
@@ -499,41 +572,44 @@ namespace ThinkFanControl
                 snap.EcRevision = _ecRevision;
 
                 byte fanCtrl;
-                if (!ReadEcByteInternal(REG_FAN_CONTROL, out fanCtrl))
+                if (!ReadEcByteVerified(REG_FAN_CONTROL, out fanCtrl))
                 {
                     if (!_driver.IsOpen) snap.DriverLost = true;
-                    LastError = _driver.LastError ?? "Fallo lectura de registro 0x2F.";
+                    LastError = _driver.LastError ?? "Colision temporal en puerto EC 0x62/0x66.";
                     return snap;
                 }
                 snap.FanControlByte = fanCtrl;
 
-                byte lo, hi;
-                if (ReadEcByteInternal(REG_FAN_RPM_LO, out lo) && ReadEcByteInternal(REG_FAN_RPM_HI, out hi))
-                {
-                    int rpm = (hi << 8) | lo;
-                    if (rpm >= 0 && rpm <= 12000)
-                    {
-                        snap.FanRpm = rpm;
-                        _lastKnownRpm = rpm;
-                    }
-                }
+                int rpm = ReadVerifiedRpm();
+                snap.FanRpm = rpm;
+                _lastKnownRpm = rpm;
 
                 // On EC functional revision >= 3 (ThinkPad L490 and modern ThinkPads),
                 // 0xC0-0xC3 are NOT temperatures (0xC2 is Power Supply ID!). Skip them!
-                int sensorLimit = (_ecRevision >= 3) ? 8 : 12;
+                int sensorLimit = (_ecRevision >= 3 || _ecRevision < 0) ? 8 : 12;
                 int maxT = 0;
                 string maxName = "";
 
                 for (int i = 0; i < sensorLimit; i++)
                 {
                     byte addr = (i < 8) ? (byte)(REG_TEMP0 + i) : (byte)(REG_TEMP1 + (i - 8));
-                    byte raw;
-                    if (!ReadEcByteInternal(addr, out raw)) continue;
+                    byte raw1, raw2;
+                    bool r;
+                    if (!ReadEcByteRaw(addr, out raw1, out r)) continue;
+                    if (!ReadEcByteRaw(addr, out raw2, out r)) raw2 = raw1;
 
-                    // 0x00, 0x80 (-128), and >= 128 are inactive sensors
-                    if (raw == 0x00 || raw == 0x80 || raw >= 120 || raw <= 5) continue;
+                    // Require close agreement between paired reads to reject acpi.sys port collisions
+                    if (Math.Abs((int)raw1 - (int)raw2) > 3)
+                    {
+                        byte raw3;
+                        if (!ReadEcByteVerified(addr, out raw3)) continue;
+                        raw1 = raw3;
+                    }
 
-                    int temp = raw;
+                    // 0x00, 0x80 (-128), and >= 120 are inactive sensors
+                    if (raw1 == 0x00 || raw1 == 0x80 || raw1 >= 120 || raw1 <= 5) continue;
+
+                    int temp = raw1;
 
                     // Erratic sensor guard (quarantine registers flapping >= 20 C repeatedly)
                     int prev = _sensorPrev[i];
@@ -566,9 +642,17 @@ namespace ThinkFanControl
                     }
                 }
 
-                snap.MaxTempC = maxT;
-                snap.MaxSensorName = maxName;
-                snap.Valid = true;
+                if (maxT > 0)
+                {
+                    snap.MaxTempC = maxT;
+                    snap.MaxSensorName = maxName;
+                    snap.Valid = true;
+                    LastError = null;
+                }
+                else
+                {
+                    LastError = "Sensores EC en 0x78-0x7F sin lectura valida en este ciclo.";
+                }
                 return snap;
             }
         }

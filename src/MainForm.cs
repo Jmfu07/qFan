@@ -51,6 +51,7 @@ namespace ThinkFanControl
 
         private NotifyIcon _trayIcon;
         private ContextMenuStrip _trayMenu;
+        private EventWaitHandle _shutdownSignal;
 
         // ThinkPad Dark Palette
         private static readonly Color BgDark = Color.FromArgb(18, 18, 22);
@@ -71,6 +72,7 @@ namespace ThinkFanControl
 
             InitializeUi();
             InitializeTray();
+            StartShutdownListener();
 
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
 
@@ -381,6 +383,31 @@ namespace ThinkFanControl
             _trayIcon.DoubleClick += delegate { RestoreFromTray(); };
         }
 
+        private void StartShutdownListener()
+        {
+            try
+            {
+                bool created;
+                _shutdownSignal = new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\qFan_Shutdown_Signal", out created);
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try
+                    {
+                        if (_shutdownSignal != null && _shutdownSignal.WaitOne())
+                        {
+                            BeginInvokeUi(delegate
+                            {
+                                _reallyExiting = true;
+                                Close();
+                            });
+                        }
+                    }
+                    catch { }
+                });
+            }
+            catch { }
+        }
+
         private void RestoreFromTray()
         {
             Show();
@@ -519,6 +546,7 @@ namespace ThinkFanControl
                 }
                 try
                 {
+                    SyncLitssvcState();
                     bool ok = _ec.Connect(autoStartDriver);
                     EcSnapshot snap = ok ? _ec.ReadSnapshot() : new EcSnapshot();
                     BeginInvokeUi(delegate
@@ -527,8 +555,16 @@ namespace ThinkFanControl
                         {
                             _lblBackend.Text = "Backend: " + _ec.ActiveBackend;
                             _lblBackend.ForeColor = AccentGreen;
+                            _txtSensors.Text = "Conectado a " + _ec.ActiveBackend + ". Leyendo sensores del EC...";
                             _lblStatus.Text = "Conectado al EC de ThinkPad correctamente.";
-                            if (snap.Valid) RenderSnapshot(snap);
+                            if (snap.Valid)
+                            {
+                                RenderSnapshot(snap);
+                            }
+                            else if (_ec.LastError != null)
+                            {
+                                _lblStatus.Text = _ec.LastError;
+                            }
                         }
                         else
                         {
@@ -687,7 +723,15 @@ namespace ThinkFanControl
                 return;
             }
 
-            if (!snap.Valid) return;
+                if (!snap.Valid)
+                {
+                    string readErr = _ec.LastError;
+                    if (readErr != null)
+                    {
+                        BeginInvokeUi(delegate { _lblStatus.Text = readErr; });
+                    }
+                    return;
+                }
 
             // Apply desired fan control logic WITHOUT needless writes when already latched
             string statusWarn = null;
@@ -851,6 +895,11 @@ namespace ThinkFanControl
             {
                 _trayIcon.Visible = false;
                 _trayIcon.Dispose();
+            }
+            if (_shutdownSignal != null)
+            {
+                try { _shutdownSignal.Set(); _shutdownSignal.Dispose(); } catch { }
+                _shutdownSignal = null;
             }
             _ec.Disconnect(true, false);
             RestoreLitssvcIfStopped();

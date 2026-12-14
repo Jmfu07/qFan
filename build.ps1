@@ -11,7 +11,24 @@ $outDir = Join-Path $root 'bin'
 $outModDir = Join-Path $outDir 'modules'
 New-Item -ItemType Directory -Force -Path $outDir, $outModDir | Out-Null
 
+# Signal any running qFan instance to restore BIOS and exit cleanly before overwriting qFan.exe
+try {
+    $ev = [System.Threading.EventWaitHandle]::OpenExisting('Local\qFan_Shutdown_Signal')
+    $null = $ev.Set()
+    $ev.Dispose()
+    Start-Sleep -Milliseconds 900
+} catch { }
+
 $exePath = Join-Path $outDir 'qFan.exe'
+$prevExe = Join-Path $outDir 'qFan.prev.exe'
+Remove-Item -LiteralPath $prevExe -Force -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath $exePath) {
+    try {
+        [System.IO.File]::OpenWrite($exePath).Close()
+    } catch {
+        Move-Item -LiteralPath $exePath -Destination $prevExe -Force -ErrorAction SilentlyContinue
+    }
+}
 $manifestPath = Join-Path $root 'app.manifest'
 $sources = @(
     (Join-Path $root 'src\PawnIODriver.cs'),
