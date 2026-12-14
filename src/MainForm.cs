@@ -75,7 +75,6 @@ namespace ThinkFanControl
             _pollTimer = new System.Windows.Forms.Timer();
             _pollTimer.Interval = _config.PollIntervalMs;
             _pollTimer.Tick += OnPollTimerTick;
-            _pollTimer.Start();
 
             if (_mode == FanControlMode.Anticheat)
             {
@@ -85,6 +84,7 @@ namespace ThinkFanControl
             {
                 ReconnectAsync(true);
             }
+            _pollTimer.Start();
         }
 
         private void InitializeUi()
@@ -113,14 +113,14 @@ namespace ThinkFanControl
             lblTitle.Text = "qFan";
             lblTitle.Font = new Font("Segoe UI Bold", 14f);
             lblTitle.ForeColor = TextLight;
-            lblTitle.SetBounds(16, 5, 90, 26);
+            lblTitle.SetBounds(16, 5, 58, 26);
             header.Controls.Add(lblTitle);
 
             Label lblSub = new Label();
             lblSub.Text = "ThinkPad Fan Controller";
             lblSub.Font = new Font("Segoe UI", 8.5f);
             lblSub.ForeColor = TextMuted;
-            lblSub.SetBounds(72, 11, 170, 18);
+            lblSub.SetBounds(76, 11, 185, 18);
             header.Controls.Add(lblSub);
 
             _lblBackend = new Label();
@@ -245,7 +245,7 @@ namespace ThinkFanControl
             cardCurve.Controls.Add(_curveChart);
 
             // Sensors Card
-            Panel cardSensors = CreateCard(16, 528, 478, 98);
+            Panel cardSensors = CreateCard(16, 526, 478, 102);
             Controls.Add(cardSensors);
             AddCardHeader(cardSensors, "SENSORES TERMICOS ACTIVOS DEL EC");
 
@@ -255,8 +255,8 @@ namespace ThinkFanControl
             _txtSensors.BorderStyle = BorderStyle.None;
             _txtSensors.BackColor = CardDark;
             _txtSensors.ForeColor = TextLight;
-            _txtSensors.Font = new Font("Consolas", 9.2f);
-            _txtSensors.SetBounds(12, 26, 454, 64);
+            _txtSensors.Font = new Font("Consolas", 9.0f);
+            _txtSensors.SetBounds(12, 24, 454, 72);
             _txtSensors.Text = "Conectando al Embedded Controller...";
             cardSensors.Controls.Add(_txtSensors);
 
@@ -403,30 +403,41 @@ namespace ThinkFanControl
 
             ThreadPool.QueueUserWorkItem(delegate
             {
-                if (!_ec.IsConnected)
+                while (Interlocked.CompareExchange(ref _workerBusy, 1, 0) != 0)
                 {
-                    if (!_ec.Connect(true))
-                    {
-                        BeginInvokeUi(delegate { ShowDisconnectedState(_ec.LastError); });
-                        return;
-                    }
+                    Thread.Sleep(20);
                 }
-                bool ok = _ec.SetManualLevelImmediate(level);
-                EcSnapshot snap = _ec.ReadSnapshot();
-                BeginInvokeUi(delegate
+                try
                 {
-                    _lblBackend.Text = "Backend: " + _ec.ActiveBackend;
-                    _lblBackend.ForeColor = AccentGreen;
-                    if (ok)
+                    if (!_ec.IsConnected)
                     {
-                        _lblStatus.Text = "Manual fijado en " + desc + (level == 64 ? " (rampa por Nivel 7 hasta >=3900 RPM)." : ".");
+                        if (!_ec.Connect(true))
+                        {
+                            BeginInvokeUi(delegate { ShowDisconnectedState(_ec.LastError); });
+                            return;
+                        }
                     }
-                    else
+                    bool ok = _ec.SetManualLevelImmediate(level);
+                    EcSnapshot snap = _ec.ReadSnapshot();
+                    BeginInvokeUi(delegate
                     {
-                        _lblStatus.Text = _ec.LastError ?? "No se pudo confirmar escritura en 0x2F.";
-                    }
-                    if (snap.Valid) RenderSnapshot(snap);
-                });
+                        _lblBackend.Text = "Backend: " + _ec.ActiveBackend;
+                        _lblBackend.ForeColor = AccentGreen;
+                        if (ok)
+                        {
+                            _lblStatus.Text = "Manual fijado en " + desc + (level == 64 ? " (rampa por Nivel 7 hasta >=3900 RPM)." : ".");
+                        }
+                        else
+                        {
+                            _lblStatus.Text = _ec.LastError ?? "No se pudo confirmar escritura en 0x2F.";
+                        }
+                        if (snap.Valid) RenderSnapshot(snap);
+                    });
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _workerBusy, 0);
+                }
             });
         }
 
@@ -485,23 +496,34 @@ namespace ThinkFanControl
 
             ThreadPool.QueueUserWorkItem(delegate
             {
-                bool ok = _ec.Connect(autoStartDriver);
-                EcSnapshot snap = ok ? _ec.ReadSnapshot() : new EcSnapshot();
-                BeginInvokeUi(delegate
+                // Serialize with poll worker so PollWorkerCycle never runs mid-connect!
+                while (Interlocked.CompareExchange(ref _workerBusy, 1, 0) != 0)
                 {
-                    if (ok)
+                    Thread.Sleep(20);
+                }
+                try
+                {
+                    bool ok = _ec.Connect(autoStartDriver);
+                    EcSnapshot snap = ok ? _ec.ReadSnapshot() : new EcSnapshot();
+                    BeginInvokeUi(delegate
                     {
-                        _lblBackend.Text = "Backend: " + _ec.ActiveBackend;
-                        _lblBackend.ForeColor = AccentGreen;
-                        _lblStatus.Text = "Conectado al EC de ThinkPad correctamente.";
-                        if (snap.Valid) RenderSnapshot(snap);
-                        TriggerImmediatePoll();
-                    }
-                    else
-                    {
-                        ShowDisconnectedState(_ec.LastError);
-                    }
-                });
+                        if (ok)
+                        {
+                            _lblBackend.Text = "Backend: " + _ec.ActiveBackend;
+                            _lblBackend.ForeColor = AccentGreen;
+                            _lblStatus.Text = "Conectado al EC de ThinkPad correctamente.";
+                            if (snap.Valid) RenderSnapshot(snap);
+                        }
+                        else
+                        {
+                            ShowDisconnectedState(_ec.LastError);
+                        }
+                    });
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _workerBusy, 0);
+                }
             });
         }
 
@@ -512,29 +534,40 @@ namespace ThinkFanControl
 
             ThreadPool.QueueUserWorkItem(delegate
             {
-                // Restores BIOS Auto (0x80), closes device handle, AND stops PawnIO kernel service!
-                _ec.Disconnect(true, true);
-                bool stillRunning = PawnIODriver.IsDriverRunning();
-
-                BeginInvokeUi(delegate
+                while (Interlocked.CompareExchange(ref _workerBusy, 1, 0) != 0)
                 {
-                    _lblBackend.Text = stillRunning
-                        ? "Backend: Handle cerrado (otro programa usa PawnIO)"
-                        : "Backend: PawnIO detenido / descargado (Modo Anticheat)";
-                    _lblBackend.ForeColor = AccentBlue;
-                    _lblTempBig.Text = "-- °C";
-                    _lblTempSub.Text = "";
-                    _lblRpmBig.Text = "-- RPM";
-                    _lblStateBig.Text = "BIOS Auto";
-                    _lblStateBig.ForeColor = AccentBlue;
-                    _curveChart.UpdateLiveTelemetry(0, 0x80);
-                    _lblStatus.Text = "Modo Anticheat activo: ventilador en BIOS Auto y driver PawnIO detenido.";
-                    _txtSensors.Text =
-                        "MODO ANTICHEAT (VANGUARD / FACEIT) ACTIVO\r\n" +
-                        "- Ventilador devuelto a BIOS Auto (0x80) y servicio PawnIO detenido.\r\n" +
-                        "- Al elegir 'Smart Curva' o 'Manual', qFan reiniciara PawnIO solo.";
-                    _trayIcon.Text = "qFan - Modo Anticheat (BIOS Auto)";
-                });
+                    Thread.Sleep(20);
+                }
+                try
+                {
+                    // Restores BIOS Auto (0x80), closes device handle, AND stops PawnIO kernel service!
+                    _ec.Disconnect(true, true);
+                    bool stillRunning = PawnIODriver.IsDriverRunning();
+
+                    BeginInvokeUi(delegate
+                    {
+                        _lblBackend.Text = stillRunning
+                            ? "Backend: Handle cerrado (otro programa usa PawnIO)"
+                            : "Backend: PawnIO detenido / descargado (Modo Anticheat)";
+                        _lblBackend.ForeColor = AccentBlue;
+                        _lblTempBig.Text = "-- °C";
+                        _lblTempSub.Text = "";
+                        _lblRpmBig.Text = "-- RPM";
+                        _lblStateBig.Text = "BIOS Auto";
+                        _lblStateBig.ForeColor = AccentBlue;
+                        _curveChart.UpdateLiveTelemetry(0, 0x80);
+                        _lblStatus.Text = "Modo Anticheat activo: ventilador en BIOS Auto y driver PawnIO detenido.";
+                        _txtSensors.Text =
+                            "MODO ANTICHEAT (VANGUARD / FACEIT) ACTIVO\r\n" +
+                            "- Ventilador devuelto a BIOS Auto (0x80) y servicio PawnIO detenido.\r\n" +
+                            "- Al elegir 'Smart Curva' o 'Manual', qFan reiniciara PawnIO solo.";
+                        _trayIcon.Text = "qFan - Modo Anticheat (BIOS Auto)";
+                    });
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _workerBusy, 0);
+                }
             });
         }
 
@@ -579,18 +612,20 @@ namespace ThinkFanControl
 
         private void PollWorkerCycle()
         {
-            // Auto-reconnect watcher when disconnected: checks if PawnIO service came back online
+            // Auto-reconnect watcher when disconnected: checks if PawnIO is installed (and starts it if stopped!)
             if (!_ec.IsConnected)
             {
-                if (PawnIODriver.IsDriverRunning())
+                if (PawnIODriver.IsDriverInstalled())
                 {
-                    if (_ec.Connect(false))
+                    if (_ec.Connect(true))
                     {
+                        EcSnapshot firstSnap = _ec.ReadSnapshot();
                         BeginInvokeUi(delegate
                         {
                             _lblBackend.Text = "Backend: " + _ec.ActiveBackend;
                             _lblBackend.ForeColor = AccentGreen;
                             _lblStatus.Text = "Driver PawnIO detectado y reconectado automaticamente.";
+                            if (firstSnap.Valid) RenderSnapshot(firstSnap);
                         });
                     }
                 }

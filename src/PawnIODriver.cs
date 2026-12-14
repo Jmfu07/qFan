@@ -1,37 +1,23 @@
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
-using System.Text;
-using Microsoft.Win32.SafeHandles;
+using System.Threading;
 
 namespace ThinkFanControl
 {
     /// <summary>
-    /// Direct kernel device client for PawnIO (\\.\GLOBALROOT\Device\PawnIO)
-    /// plus Windows SCM service health/start/stop management.
-    /// Avoids pinning PawnIOLib.dll and detects driver unload/reload immediately.
+    /// Official PawnIOLib.dll client + Windows SCM service state monitor.
+    /// Loads a temporary shadow copy of PawnIOLib.dll so the original file in
+    /// C:\Program Files\PawnIO is never locked during driver updates/uninstalls,
+    /// and queries SCM to detect driver stop/unload/install in real time.
     /// </summary>
     public sealed class PawnIODriver : IDisposable
     {
-        // PawnIO documented IOCTLs (device type 41394, METHOD_BUFFERED, FILE_ANY_ACCESS)
-        private const uint PAWNIO_DEVICE_TYPE = 41394;
-        private const uint IOCTL_PIO_LOAD_BINARY = (PAWNIO_DEVICE_TYPE << 16) | (0x821u << 2);
-        private const uint IOCTL_PIO_EXECUTE_FN  = (PAWNIO_DEVICE_TYPE << 16) | (0x841u << 2);
-        private const int FN_NAME_LEN = 32;
-
-        private const uint GENERIC_READ = 0x80000000;
-        private const uint GENERIC_WRITE = 0x40000000;
-        private const uint FILE_SHARE_READ = 0x00000001;
-        private const uint FILE_SHARE_WRITE = 0x00000002;
-        private const uint OPEN_EXISTING = 3;
-
-        // SCM constants
         private const uint SC_MANAGER_CONNECT = 0x0001;
         private const uint SERVICE_QUERY_STATUS = 0x0004;
         private const uint SERVICE_START = 0x0010;
         private const uint SERVICE_STOP = 0x0020;
         private const int SERVICE_STOPPED = 1;
-        private const int SERVICE_STOP_PENDING = 3;
         private const int SERVICE_RUNNING = 4;
         private const int SERVICE_CONTROL_STOP = 1;
 
@@ -48,25 +34,13 @@ namespace ThinkFanControl
         }
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern SafeFileHandle CreateFileW(
-            string lpFileName,
-            uint dwDesiredAccess,
-            uint dwShareMode,
-            IntPtr lpSecurityAttributes,
-            uint dwCreationDisposition,
-            uint dwFlagsAndAttributes,
-            IntPtr hTemplateFile);
+        private static extern IntPtr LoadLibraryW(string lpFileName);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+        private static extern IntPtr GetProcAddress(IntPtr hModule, string procName);
 
         [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool DeviceIoControl(
-            SafeFileHandle hDevice,
-            uint dwIoControlCode,
-            byte[] lpInBuffer,
-            int nInBufferSize,
-            byte[] lpOutBuffer,
-            int nOutBufferSize,
-            out int lpBytesReturned,
-            IntPtr lpOverlapped);
+        private static extern bool FreeLibrary(IntPtr hModule);
 
         [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern IntPtr OpenSCManagerW(string machineName, string databaseName, uint dwAccess);
@@ -86,19 +60,59 @@ namespace ThinkFanControl
         [DllImport("advapi32.dll", SetLastError = true)]
         private static extern bool CloseServiceHandle(IntPtr hSCObject);
 
-        private SafeFileHandle _deviceHandle;
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int PawnIOOpenDelegate(out IntPtr handle);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int PawnIOLoadDelegate(IntPtr handle, byte[] blob, UIntPtr size);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall, CharSet = CharSet.Ansi)]
+        private delegate int PawnIOExecuteDelegate(
+            IntPtr handle,
+            string name,
+            ulong[] input,
+            UIntPtr inSize,
+            [Out] ulong[] output,
+            UIntPtr outSize,
+            out UIntPtr returnSize);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int PawnIOCloseDelegate(IntPtr handle);
+
+        private IntPtr _dllHandle = IntPtr.Zero;
+        private IntPtr _pioHandle = IntPtr.Zero;
+        private string _shadowDllPath;
         private int _consecutiveErrors = 0;
+
+        private PawnIOOpenDelegate _open;
+        private PawnIOLoadDelegate _load;
+        private PawnIOExecuteDelegate _execute;
+        private PawnIOCloseDelegate _close;
 
         public bool IsOpen
         {
-            get { return _deviceHandle != null && !_deviceHandle.IsInvalid && !_deviceHandle.IsClosed; }
+            get { return _pioHandle != IntPtr.Zero; }
         }
 
         public string LastError { get; private set; }
 
+        public static string FindInstalledPawnIoDll()
+        {
+            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+            string local = Path.Combine(baseDir, "PawnIOLib.dll");
+            if (File.Exists(local)) return local;
+
+            string pf = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "PawnIO", "PawnIOLib.dll");
+            if (File.Exists(pf)) return pf;
+
+            string pfW64 = @"C:\Program Files\PawnIO\PawnIOLib.dll";
+            if (File.Exists(pfW64)) return pfW64;
+
+            return null;
+        }
+
         /// <summary>
-        /// Queries Windows SCM for PawnIO kernel driver state:
-        /// returns 4 = RUNNING, 1 = STOPPED, 3 = STOP_PENDING, 0 = NOT_INSTALLED / inaccessible.
+        /// Returns 4 = RUNNING, 1 = STOPPED, 0 = NOT_INSTALLED.
         /// </summary>
         public static int GetPawnIoServiceState()
         {
@@ -128,9 +142,14 @@ namespace ThinkFanControl
             }
         }
 
+        public static bool IsDriverInstalled()
+        {
+            return GetPawnIoServiceState() != 0 && FindInstalledPawnIoDll() != null;
+        }
+
         public static bool IsDriverRunning()
         {
-            return GetPawnIoServiceState() == SERVICE_RUNNING;
+            return GetPawnIoServiceState() == SERVICE_RUNNING && FindInstalledPawnIoDll() != null;
         }
 
         public static bool TryStartDriverService()
@@ -148,9 +167,9 @@ namespace ThinkFanControl
                         return true;
 
                     StartServiceW(svc, 0, IntPtr.Zero);
-                    for (int i = 0; i < 20; i++)
+                    for (int i = 0; i < 25; i++)
                     {
-                        System.Threading.Thread.Sleep(100);
+                        Thread.Sleep(80);
                         if (QueryServiceStatus(svc, out st) && st.dwCurrentState == SERVICE_RUNNING)
                             return true;
                     }
@@ -184,7 +203,7 @@ namespace ThinkFanControl
                     ControlService(svc, SERVICE_CONTROL_STOP, out st);
                     for (int i = 0; i < 25; i++)
                     {
-                        System.Threading.Thread.Sleep(100);
+                        Thread.Sleep(80);
                         if (QueryServiceStatus(svc, out st) && st.dwCurrentState == SERVICE_STOPPED)
                             return true;
                     }
@@ -201,29 +220,63 @@ namespace ThinkFanControl
             }
         }
 
-        private static SafeFileHandle OpenDeviceHandle()
+        private bool EnsureLibraryLoaded()
         {
-            SafeFileHandle h = CreateFileW(
-                "\\\\.\\GLOBALROOT\\Device\\PawnIO",
-                GENERIC_READ | GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                IntPtr.Zero,
-                OPEN_EXISTING,
-                0,
-                IntPtr.Zero);
-
-            if (h == null || h.IsInvalid)
+            string srcDll = FindInstalledPawnIoDll();
+            if (srcDll == null)
             {
-                h = CreateFileW(
-                    "\\\\.\\PawnIO",
-                    GENERIC_READ | GENERIC_WRITE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    IntPtr.Zero,
-                    OPEN_EXISTING,
-                    0,
-                    IntPtr.Zero);
+                CloseHandle();
+                LastError = "No se encontro PawnIOLib.dll. Instala PawnIO con Instalar_qFan.bat o en pawnio.eu.";
+                return false;
             }
-            return h;
+
+            if (_dllHandle != IntPtr.Zero) return true;
+
+            // Shadow-copy PawnIOLib.dll into %TEMP% so C:\Program Files\PawnIO\PawnIOLib.dll is never locked
+            try
+            {
+                string tempDir = Path.Combine(Path.GetTempPath(), "qFan_PawnIO");
+                Directory.CreateDirectory(tempDir);
+                _shadowDllPath = Path.Combine(tempDir, "PawnIOLib_shadow.dll");
+                File.Copy(srcDll, _shadowDllPath, true);
+            }
+            catch
+            {
+                _shadowDllPath = srcDll;
+            }
+
+            _dllHandle = LoadLibraryW(_shadowDllPath);
+            if (_dllHandle == IntPtr.Zero)
+            {
+                _dllHandle = LoadLibraryW(srcDll);
+            }
+
+            if (_dllHandle == IntPtr.Zero)
+            {
+                LastError = "No se pudo cargar PawnIOLib.dll (Win32 " + Marshal.GetLastWin32Error() + ").";
+                return false;
+            }
+
+            _open = GetExport<PawnIOOpenDelegate>("pawnio_open");
+            _load = GetExport<PawnIOLoadDelegate>("pawnio_load");
+            _execute = GetExport<PawnIOExecuteDelegate>("pawnio_execute");
+            _close = GetExport<PawnIOCloseDelegate>("pawnio_close");
+
+            if (_open == null || _load == null || _execute == null || _close == null)
+            {
+                LastError = "PawnIOLib.dll no exporta las funciones oficiales de PawnIO.";
+                UnloadLibrary();
+                return false;
+            }
+
+            return true;
+        }
+
+        private T GetExport<T>(string name) where T : class
+        {
+            IntPtr ptr = GetProcAddress(_dllHandle, name);
+            if (ptr == IntPtr.Zero) return null;
+            return Marshal.GetDelegateForFunctionPointer(ptr, typeof(T)) as T;
         }
 
         public bool OpenAndLoadModule(string moduleFilePath, bool autoStartService)
@@ -232,14 +285,14 @@ namespace ThinkFanControl
 
             if (!File.Exists(moduleFilePath))
             {
-                LastError = "Falta el modulo firmado: " + Path.GetFileName(moduleFilePath);
+                LastError = "Falta modulo firmado: " + Path.GetFileName(moduleFilePath);
                 return false;
             }
 
             int svcState = GetPawnIoServiceState();
             if (svcState == 0)
             {
-                LastError = "El driver PawnIO no esta instalado (ejecuta Instalar_qFan.bat o baja PawnIO en pawnio.eu).";
+                LastError = "El servicio PawnIO no esta instalado (usa Instalar_qFan.bat).";
                 return false;
             }
 
@@ -247,81 +300,58 @@ namespace ThinkFanControl
             {
                 if (!autoStartService || !TryStartDriverService())
                 {
-                    LastError = "El servicio PawnIO esta detenido / descargado. Pulsa 'Reconectar' para iniciarlo.";
+                    LastError = "El servicio PawnIO esta detenido. Pulsa 'Reconectar' para iniciarlo.";
                     return false;
                 }
             }
 
-            SafeFileHandle dev = OpenDeviceHandle();
-            if (dev == null || dev.IsInvalid)
+            if (!EnsureLibraryLoaded())
             {
-                int err = Marshal.GetLastWin32Error();
-                LastError = string.Format("No se pudo abrir el dispositivo PawnIO (Win32 {0}). Ejecuta como Administrador.", err);
+                return false;
+            }
+
+            IntPtr h;
+            int hr = _open(out h);
+            if (hr < 0 || h == IntPtr.Zero)
+            {
+                // pawnio_open also fails if service stopped right before open; try starting once if requested
+                if (autoStartService && TryStartDriverService())
+                {
+                    hr = _open(out h);
+                }
+            }
+
+            if (hr < 0 || h == IntPtr.Zero)
+            {
+                LastError = string.Format("pawnio_open fallo (0x{0:X8}). Ejecuta qFan como Administrador.", hr);
                 return false;
             }
 
             byte[] blob = File.ReadAllBytes(moduleFilePath);
-            int bytesRet;
-            bool ok = DeviceIoControl(dev, IOCTL_PIO_LOAD_BINARY, blob, blob.Length, null, 0, out bytesRet, IntPtr.Zero);
-            if (!ok)
+            hr = _load(h, blob, new UIntPtr((uint)blob.Length));
+            if (hr < 0)
             {
-                int err = Marshal.GetLastWin32Error();
-                dev.Dispose();
-                LastError = string.Format("PawnIO rechazo {0} (Win32 {1}).", Path.GetFileName(moduleFilePath), err);
+                try { _close(h); } catch { }
+                LastError = string.Format("Modulo {0} no compatible con este equipo (0x{1:X8}).", Path.GetFileName(moduleFilePath), hr);
                 return false;
             }
 
-            _deviceHandle = dev;
+            _pioHandle = h;
             _consecutiveErrors = 0;
             LastError = null;
             return true;
         }
 
-        private bool ExecuteIoctl(string fnName, ulong[] args, int argCount, out ulong outVal)
+        private bool CheckHealthBeforeIo()
         {
-            outVal = 0;
-            if (!IsOpen) return false;
+            if (_pioHandle == IntPtr.Zero) return false;
 
-            // Detect if kernel service is stopping or stopped so we release handle immediately
-            int state = GetPawnIoServiceState();
-            if (state != SERVICE_RUNNING)
+            // Detect immediately if PawnIO was uninstalled or kernel service stopped
+            if (GetPawnIoServiceState() != SERVICE_RUNNING || FindInstalledPawnIoDll() == null)
             {
                 LastError = "El driver PawnIO fue detenido o desinstalado.";
-                CloseHandle();
+                UnloadLibrary();
                 return false;
-            }
-
-            byte[] inBuf = new byte[FN_NAME_LEN + (argCount * 8)];
-            byte[] nameBytes = Encoding.ASCII.GetBytes(fnName);
-            int copyLen = Math.Min(nameBytes.Length, FN_NAME_LEN - 1);
-            Buffer.BlockCopy(nameBytes, 0, inBuf, 0, copyLen);
-
-            for (int i = 0; i < argCount; i++)
-            {
-                byte[] cell = BitConverter.GetBytes(args[i]);
-                Buffer.BlockCopy(cell, 0, inBuf, FN_NAME_LEN + (i * 8), 8);
-            }
-
-            int outBytesLen = (fnName == "ioctl_pio_read") ? 8 : 0;
-            byte[] outBuf = outBytesLen > 0 ? new byte[outBytesLen] : null;
-            int written;
-            bool ok = DeviceIoControl(_deviceHandle, IOCTL_PIO_EXECUTE_FN, inBuf, inBuf.Length, outBuf, outBytesLen, out written, IntPtr.Zero);
-            if (!ok || written != outBytesLen)
-            {
-                int err = Marshal.GetLastWin32Error();
-                _consecutiveErrors++;
-                LastError = string.Format("{0} fallo (Win32 {1})", fnName, err);
-                if (_consecutiveErrors >= 3 || !IsDriverRunning())
-                {
-                    CloseHandle();
-                }
-                return false;
-            }
-
-            _consecutiveErrors = 0;
-            if (outBytesLen == 8)
-            {
-                outVal = BitConverter.ToUInt64(outBuf, 0);
             }
             return true;
         }
@@ -329,31 +359,77 @@ namespace ThinkFanControl
         public bool ReadPortByte(ushort port, out byte value)
         {
             value = 0xFF;
-            ulong res;
-            if (!ExecuteIoctl("ioctl_pio_read", new ulong[] { port }, 1, out res))
+            if (!CheckHealthBeforeIo()) return false;
+
+            ulong[] inp = new ulong[] { port };
+            ulong[] outp = new ulong[1];
+            UIntPtr retSize;
+            int hr = _execute(_pioHandle, "ioctl_pio_read", inp, new UIntPtr(1), outp, new UIntPtr(1), out retSize);
+            if (hr < 0)
+            {
+                _consecutiveErrors++;
+                LastError = string.Format("ioctl_pio_read(0x{0:X}) fallo: 0x{1:X8}", port, hr);
+                if (_consecutiveErrors >= 3 || !IsDriverRunning())
+                {
+                    UnloadLibrary();
+                }
                 return false;
-            value = (byte)(res & 0xFF);
+            }
+
+            _consecutiveErrors = 0;
+            value = (byte)(outp[0] & 0xFF);
             return true;
         }
 
         public bool WritePortByte(ushort port, byte value)
         {
-            ulong unused;
-            return ExecuteIoctl("ioctl_pio_write", new ulong[] { port, value }, 2, out unused);
+            if (!CheckHealthBeforeIo()) return false;
+
+            ulong[] inp = new ulong[] { port, value };
+            ulong[] outp = new ulong[1];
+            UIntPtr retSize;
+            int hr = _execute(_pioHandle, "ioctl_pio_write", inp, new UIntPtr(2), outp, UIntPtr.Zero, out retSize);
+            if (hr < 0)
+            {
+                _consecutiveErrors++;
+                LastError = string.Format("ioctl_pio_write(0x{0:X}, 0x{1:X2}) fallo: 0x{2:X8}", port, value, hr);
+                if (_consecutiveErrors >= 3 || !IsDriverRunning())
+                {
+                    UnloadLibrary();
+                }
+                return false;
+            }
+
+            _consecutiveErrors = 0;
+            return true;
         }
 
         public void CloseHandle()
         {
-            if (_deviceHandle != null)
+            if (_pioHandle != IntPtr.Zero && _close != null)
             {
-                try { _deviceHandle.Dispose(); } catch { }
-                _deviceHandle = null;
+                try { _close(_pioHandle); } catch { }
+                _pioHandle = IntPtr.Zero;
+            }
+        }
+
+        public void UnloadLibrary()
+        {
+            CloseHandle();
+            _open = null;
+            _load = null;
+            _execute = null;
+            _close = null;
+            if (_dllHandle != IntPtr.Zero)
+            {
+                try { FreeLibrary(_dllHandle); } catch { }
+                _dllHandle = IntPtr.Zero;
             }
         }
 
         public void Dispose()
         {
-            CloseHandle();
+            UnloadLibrary();
         }
     }
 }

@@ -176,7 +176,7 @@ namespace ThinkFanControl
                     try { SetFanByteConfirmed(FAN_BIOS_AUTO); } catch { }
                 }
 
-                _driver.CloseHandle();
+                _driver.UnloadLibrary();
 
                 if (stopKernelDriver)
                 {
@@ -257,6 +257,7 @@ namespace ThinkFanControl
         private bool WaitForControllerReady()
         {
             Stopwatch sw = Stopwatch.StartNew();
+            int polls = 0;
             while (true)
             {
                 byte st;
@@ -273,33 +274,41 @@ namespace ThinkFanControl
                 }
 
                 if (sw.ElapsedMilliseconds >= EC_TIMEOUT_MS) return false;
-                Thread.Sleep(EC_SLEEP_MS);
+                polls++;
+                if (polls <= 25) Thread.SpinWait(400);
+                else Thread.Sleep(2);
             }
         }
 
         private bool WaitIbfClear()
         {
             Stopwatch sw = Stopwatch.StartNew();
+            int polls = 0;
             while (true)
             {
                 byte st;
                 if (!_driver.ReadPortByte(_cmdPort, out st)) return false;
                 if ((st & EC_STAT_IBF) == 0) return true;
                 if (sw.ElapsedMilliseconds >= EC_TIMEOUT_MS) return false;
-                Thread.Sleep(EC_SLEEP_MS);
+                polls++;
+                if (polls <= 25) Thread.SpinWait(400);
+                else Thread.Sleep(2);
             }
         }
 
         private bool WaitObfSet()
         {
             Stopwatch sw = Stopwatch.StartNew();
+            int polls = 0;
             while (true)
             {
                 byte st;
                 if (!_driver.ReadPortByte(_cmdPort, out st)) return false;
                 if ((st & EC_STAT_OBF) != 0) return true;
                 if (sw.ElapsedMilliseconds >= EC_TIMEOUT_MS) return false;
-                Thread.Sleep(EC_SLEEP_MS);
+                polls++;
+                if (polls <= 25) Thread.SpinWait(400);
+                else Thread.Sleep(2);
             }
         }
 
