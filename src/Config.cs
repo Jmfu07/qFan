@@ -30,7 +30,11 @@ namespace ThinkFanControl
         public int ManualLevel { get; set; }
         public int HysteresisC { get; set; }
         public int PollIntervalMs { get; set; }
+        public int ManualSafeTempC { get; set; }
         public int EmergencyBiosTempC { get; set; }
+        public int LowBatteryThresholdPercent { get; set; }
+        public int LowBatteryRecoveryPercent { get; set; }
+        public int MaxConsecutiveEcErrors { get; set; }
         public bool PauseLenovoThermalService { get; set; }
         public List<FanCurveStep> SmartCurve { get; set; }
 
@@ -40,7 +44,11 @@ namespace ThinkFanControl
             ManualLevel = 4;
             HysteresisC = 4;
             PollIntervalMs = 1000;
-            EmergencyBiosTempC = 95;
+            ManualSafeTempC = 85;
+            EmergencyBiosTempC = 90;
+            LowBatteryThresholdPercent = 20;
+            LowBatteryRecoveryPercent = 25;
+            MaxConsecutiveEcErrors = 3;
             PauseLenovoThermalService = true;
             SmartCurve = CreateBalancedL490Preset();
         }
@@ -54,7 +62,7 @@ namespace ThinkFanControl
                 new FanCurveStep(66, 2),
                 new FanCurveStep(74, 4),
                 new FanCurveStep(82, 7),
-                new FanCurveStep(90, 64)
+                new FanCurveStep(88, 64)
             };
         }
 
@@ -68,7 +76,7 @@ namespace ThinkFanControl
                 new FanCurveStep(67, 4),
                 new FanCurveStep(73, 6),
                 new FanCurveStep(79, 7),
-                new FanCurveStep(86, 64)
+                new FanCurveStep(85, 64)
             };
         }
 
@@ -126,12 +134,32 @@ namespace ThinkFanControl
                     else if (k.Equals("PollIntervalMs", StringComparison.OrdinalIgnoreCase))
                     {
                         int n;
-                        if (int.TryParse(v, out n) && n >= 1000 && n <= 10000) cfg.PollIntervalMs = n;
+                        if (int.TryParse(v, out n) && n >= 500 && n <= 10000) cfg.PollIntervalMs = n;
+                    }
+                    else if (k.Equals("ManualSafeTempC", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int n;
+                        if (int.TryParse(v, out n) && n >= 70 && n <= 92) cfg.ManualSafeTempC = n;
                     }
                     else if (k.Equals("EmergencyBiosTempC", StringComparison.OrdinalIgnoreCase))
                     {
                         int n;
-                        if (int.TryParse(v, out n) && n >= 80 && n <= 105) cfg.EmergencyBiosTempC = n;
+                        if (int.TryParse(v, out n) && n >= 80 && n <= 98) cfg.EmergencyBiosTempC = n;
+                    }
+                    else if (k.Equals("LowBatteryThresholdPercent", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int n;
+                        if (int.TryParse(v, out n) && n >= 5 && n <= 50) cfg.LowBatteryThresholdPercent = n;
+                    }
+                    else if (k.Equals("LowBatteryRecoveryPercent", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int n;
+                        if (int.TryParse(v, out n) && n >= 10 && n <= 60) cfg.LowBatteryRecoveryPercent = n;
+                    }
+                    else if (k.Equals("MaxConsecutiveEcErrors", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int n;
+                        if (int.TryParse(v, out n) && n >= 2 && n <= 10) cfg.MaxConsecutiveEcErrors = n;
                     }
                     else if (k.Equals("PauseLenovoThermalService", StringComparison.OrdinalIgnoreCase))
                     {
@@ -148,6 +176,15 @@ namespace ThinkFanControl
                             loadedCurve.Add(new FanCurveStep(t, NormalizeLevel(l)));
                         }
                     }
+                }
+
+                if (cfg.LowBatteryRecoveryPercent <= cfg.LowBatteryThresholdPercent)
+                {
+                    cfg.LowBatteryRecoveryPercent = Math.Min(60, cfg.LowBatteryThresholdPercent + 5);
+                }
+                if (cfg.EmergencyBiosTempC <= cfg.ManualSafeTempC)
+                {
+                    cfg.ManualSafeTempC = Math.Max(70, cfg.EmergencyBiosTempC - 5);
                 }
 
                 if (loadedCurve.Count >= 2)
@@ -186,12 +223,16 @@ namespace ThinkFanControl
             try
             {
                 List<string> lines = new List<string>();
-                lines.Add("# qFan - Configuracion");
+                lines.Add("# qFan - Configuracion y Fail-Safes");
                 lines.Add("DefaultMode=" + DefaultMode.ToString());
                 lines.Add("ManualLevel=" + ManualLevel);
                 lines.Add("HysteresisC=" + HysteresisC);
                 lines.Add("PollIntervalMs=" + PollIntervalMs);
+                lines.Add("ManualSafeTempC=" + ManualSafeTempC);
                 lines.Add("EmergencyBiosTempC=" + EmergencyBiosTempC);
+                lines.Add("LowBatteryThresholdPercent=" + LowBatteryThresholdPercent);
+                lines.Add("LowBatteryRecoveryPercent=" + LowBatteryRecoveryPercent);
+                lines.Add("MaxConsecutiveEcErrors=" + MaxConsecutiveEcErrors);
                 lines.Add("PauseLenovoThermalService=" + PauseLenovoThermalService);
                 lines.Add("# Curva Smart: Level=TempC,Nivel (0-7 o 64=Max)");
                 foreach (FanCurveStep s in SmartCurve)
@@ -203,17 +244,12 @@ namespace ThinkFanControl
             catch { }
         }
 
-        /// <summary>
-        /// Evaluates target fan level with asymmetric cool-down hysteresis
-        /// (modeled on TPFanCtrl2 SmartControl) so the fan never hunts up/down.
-        /// </summary>
         public int EvaluateSmartLevel(int currentTempC, int previousLevel)
         {
             if (SmartCurve == null || SmartCurve.Count == 0) return 3;
 
             int prevOrder = LevelToOrder(previousLevel);
 
-            // 1. Check upward ramp: immediate threshold match
             int upOrder = LevelToOrder(SmartCurve[0].Level);
             if (currentTempC < SmartCurve[0].TempC)
             {
@@ -233,7 +269,6 @@ namespace ThinkFanControl
                 return OrderToLevel(upOrder);
             }
 
-            // 2. Downward ramp: must cool below (step.TempC - HysteresisC) to drop below that step
             int downOrder = 0;
             foreach (FanCurveStep step in SmartCurve)
             {

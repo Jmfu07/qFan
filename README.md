@@ -11,7 +11,11 @@ Controlador moderno de ventilador para **Lenovo ThinkPad** (diseñado para **Thi
   1. `LpcThinkpadEC.bin` (ventana dedicada ThinkPad `0x1600`/`0x1604`, sin conflictos con Windows ACPI).
   2. Fallback automático a `LpcACPIEC.bin` (`0x62`/`0x66` con mutex `Global\Access_EC`).
 * **4 modos de control:** `BIOS Auto` (`0x80`), `Smart Curva` (con histéresis configurable), `Manual` (`0–7` y `64 = Max/Disengaged`), y **`Anticheat`** (restaura BIOS Auto y cierra la conexión PawnIO antes de abrir juegos con Vanguard/FACEIT).
-* **Seguridad térmica integrada:** devuelve automáticamente el ventilador a `BIOS Auto` al cerrar la app, al suspender el equipo o si la temperatura supera `EmergencyBiosTempC` (92 °C por defecto).
+* **Seguridad y Fail-Safes del EC:**
+  * **Restauración obligatoria a `BIOS Auto (0x80)`:** intercepta `WM_QUERYENDSESSION`, `WM_ENDSESSION`, `WM_POWERBROADCAST` (`PBT_APMSUSPEND`/`STANDBY`), `SetConsoleCtrlHandler`, `ProcessExit` y prioridad alta `SetProcessShutdownParameters(0x3FF)` con escritura de emergencia `< 100 ms`.
+  * **Fail-safe de batería baja:** bloquea modos `Manual` y `Smart` y fuerza `BIOS Auto (0x80)` si la batería cae a `<= 20%` sin cargador AC (se desbloquea solo al conectar cargador o superar `25%`).
+  * **Fail-safe térmico en 2 etapas (sin ciclado):** cancela el modo `Manual` lento a `>= 85 °C` y fuerza retorno permanente a `BIOS Auto (0x80)` a `>= 90 °C`.
+  * **Escritura EC blindada:** whitelist exclusiva al registro `0x2F` (`0x00..0x07`, `0x40`, `0x80`), mutex multi-proceso `Global\Access_EC` y recuperación a `BIOS Auto` ante `>= 3` errores seguidos del EC.
 * **Bandeja del sistema (System Tray):** al cerrar la ventana se minimiza a la bandeja; para salir por completo usa *Clic derecho → Salir (Restaurar BIOS)*.
 
 ## Compilar manualmente
