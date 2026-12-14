@@ -69,6 +69,9 @@ namespace ThinkFanControl
         private volatile bool _isLidClosed = false;
         private volatile bool _displaySleepPaused = false;
         private volatile bool _reallyExiting = false;
+        private readonly bool _startMinimized;
+        private bool _allowInitialShow = false;
+        private bool _suppressStartupToggle = false;
 
         // UI Controls
         private Label _lblModelSub;
@@ -98,6 +101,7 @@ namespace ThinkFanControl
         private Button _btnHystCycle;
         private CheckBox _chkPauseLitssvc;
         private CheckBox _chkBiosOnDisplayOff;
+        private CheckBox _chkStartWithWindows;
 
         private NotifyIcon _trayIcon;
         private ContextMenuStrip _trayMenu;
@@ -118,10 +122,12 @@ namespace ThinkFanControl
         private static readonly Color AccentAmber = Color.FromArgb(232, 158, 28);
         private static readonly Color AccentBlue = Color.FromArgb(52, 130, 226);
 
-        public MainForm(ThinkPadEC ec, AppConfig config)
+        public MainForm(ThinkPadEC ec, AppConfig config, bool startMinimized)
         {
             _ec = ec;
             _config = config;
+            _startMinimized = startMinimized;
+            _allowInitialShow = !startMinimized;
             _mode = _config.DefaultMode;
 
             if (!_ec.Profile.AllowThinkPadEcWrite)
@@ -191,7 +197,7 @@ namespace ThinkFanControl
         private void InitializeUi()
         {
             Text = "qFan - Multi-Laptop EC Controller (PawnIO)";
-            ClientSize = new Size(520, 700);
+            ClientSize = new Size(520, 724);
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -416,13 +422,44 @@ namespace ThinkFanControl
             };
             Controls.Add(_chkBiosOnDisplayOff);
 
+            _chkStartWithWindows = new CheckBox();
+            _chkStartWithWindows.Text = "Iniciar con Windows (en bandeja, sin ventana UAC)";
+            _chkStartWithWindows.Font = new Font("Segoe UI", 8.1f);
+            _chkStartWithWindows.ForeColor = TextMuted;
+            _chkStartWithWindows.SetBounds(16, 678, 360, 20);
+            _suppressStartupToggle = true;
+            _chkStartWithWindows.Checked = StartupManager.IsAutoStartEnabled();
+            _suppressStartupToggle = false;
+            _chkStartWithWindows.CheckedChanged += delegate
+            {
+                if (_suppressStartupToggle) return;
+                bool wantEnable = _chkStartWithWindows.Checked;
+                string err;
+                if (StartupManager.SetAutoStart(wantEnable, out err))
+                {
+                    _lblStatus.ForeColor = AccentGreen;
+                    _lblStatus.Text = wantEnable
+                        ? "Inicio automatico activado (arrancara en bandeja con el modo guardado)."
+                        : "Inicio automatico con Windows desactivado.";
+                }
+                else
+                {
+                    _suppressStartupToggle = true;
+                    _chkStartWithWindows.Checked = !wantEnable;
+                    _suppressStartupToggle = false;
+                    _lblStatus.ForeColor = ThinkRed;
+                    _lblStatus.Text = "Error inicio automatico: " + (err ?? "desconocido");
+                }
+            };
+            Controls.Add(_chkStartWithWindows);
+
             LinkLabel lnkPawnIO = new LinkLabel();
             lnkPawnIO.Text = "pawnio.eu";
             lnkPawnIO.LinkColor = AccentBlue;
             lnkPawnIO.ActiveLinkColor = ThinkRed;
             lnkPawnIO.Font = new Font("Segoe UI", 8.2f);
             lnkPawnIO.TextAlign = ContentAlignment.MiddleRight;
-            lnkPawnIO.SetBounds(434, 657, 70, 18);
+            lnkPawnIO.SetBounds(434, 679, 70, 18);
             lnkPawnIO.LinkClicked += delegate
             {
                 try { Process.Start("https://pawnio.eu/"); } catch { }
@@ -550,8 +587,19 @@ namespace ThinkFanControl
             catch { }
         }
 
+        protected override void SetVisibleCore(bool value)
+        {
+            if (_startMinimized && !_allowInitialShow)
+            {
+                if (!IsHandleCreated) CreateHandle();
+                value = false;
+            }
+            base.SetVisibleCore(value);
+        }
+
         private void RestoreFromTray()
         {
+            _allowInitialShow = true;
             Show();
             WindowState = FormWindowState.Normal;
             Activate();
@@ -899,6 +947,10 @@ namespace ThinkFanControl
                             if (snap.Valid)
                             {
                                 RenderSnapshot(snap);
+                            }
+                            if (IsCustomControlAllowed && (_mode == FanControlMode.Manual || _mode == FanControlMode.Turbo || _mode == FanControlMode.Smart))
+                            {
+                                TriggerImmediatePoll();
                             }
                         }
                         else

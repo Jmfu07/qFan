@@ -24,8 +24,20 @@ namespace ThinkFanControl
         internal static volatile bool LitssvcStoppedByQFan = false;
 
         [STAThread]
-        private static void Main()
+        private static void Main(string[] args)
         {
+            bool startMinimized = false;
+            if (args != null)
+            {
+                for (int i = 0; i < args.Length; i++)
+                {
+                    if (string.Equals(args[i], "--minimized", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(args[i], "/minimized", StringComparison.OrdinalIgnoreCase))
+                    {
+                        startMinimized = true;
+                    }
+                }
+            }
             bool createdNew;
             using (Mutex singleInstance = new Mutex(true, "Local\\ThinkFanControl_PawnIO_SingleInstance", out createdNew))
             {
@@ -99,7 +111,7 @@ namespace ThinkFanControl
                     {
                         config.DefaultMode = FanControlMode.Smart;
                     }
-                    Application.Run(new MainForm(_globalEc, config));
+                    Application.Run(new MainForm(_globalEc, config, startMinimized));
                 }
                 finally
                 {
