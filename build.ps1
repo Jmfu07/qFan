@@ -31,6 +31,7 @@ if (Test-Path -LiteralPath $exePath) {
 }
 $manifestPath = Join-Path $root 'app.manifest'
 $sources = @(
+    (Join-Path $root 'src\HardwareProfile.cs'),
     (Join-Path $root 'src\PawnIODriver.cs'),
     (Join-Path $root 'src\PowerMonitor.cs'),
     (Join-Path $root 'src\ThinkPadEC.cs'),

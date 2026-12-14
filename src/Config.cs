@@ -9,13 +9,14 @@ namespace ThinkFanControl
         Bios = 0,
         Smart = 1,
         Manual = 2,
-        Anticheat = 3
+        Anticheat = 3,
+        Turbo = 4
     }
 
     public sealed class FanCurveStep
     {
         public int TempC { get; set; }
-        public int Level { get; set; } // 0..7 or 64 (Disengaged MAX)
+        public int Level { get; set; } // 0..7 or 64 (Disengaged Turbo)
 
         public FanCurveStep(int tempC, int level)
         {
@@ -36,6 +37,7 @@ namespace ThinkFanControl
         public int LowBatteryRecoveryPercent { get; set; }
         public int MaxConsecutiveEcErrors { get; set; }
         public bool PauseLenovoThermalService { get; set; }
+        public bool BiosOnDisplayOff { get; set; }
         public List<FanCurveStep> SmartCurve { get; set; }
 
         public AppConfig()
@@ -43,13 +45,14 @@ namespace ThinkFanControl
             DefaultMode = FanControlMode.Smart;
             ManualLevel = 4;
             HysteresisC = 4;
-            PollIntervalMs = 1000;
+            PollIntervalMs = 2000;
             ManualSafeTempC = 85;
             EmergencyBiosTempC = 90;
             LowBatteryThresholdPercent = 20;
             LowBatteryRecoveryPercent = 25;
             MaxConsecutiveEcErrors = 3;
             PauseLenovoThermalService = true;
+            BiosOnDisplayOff = true;
             SmartCurve = CreateBalancedL490Preset();
         }
 
@@ -134,7 +137,7 @@ namespace ThinkFanControl
                     else if (k.Equals("PollIntervalMs", StringComparison.OrdinalIgnoreCase))
                     {
                         int n;
-                        if (int.TryParse(v, out n) && n >= 500 && n <= 10000) cfg.PollIntervalMs = n;
+                        if (int.TryParse(v, out n) && n >= 1200 && n <= 10000) cfg.PollIntervalMs = n;
                     }
                     else if (k.Equals("ManualSafeTempC", StringComparison.OrdinalIgnoreCase))
                     {
@@ -165,6 +168,11 @@ namespace ThinkFanControl
                     {
                         bool b;
                         if (bool.TryParse(v, out b)) cfg.PauseLenovoThermalService = b;
+                    }
+                    else if (k.Equals("BiosOnDisplayOff", StringComparison.OrdinalIgnoreCase))
+                    {
+                        bool b;
+                        if (bool.TryParse(v, out b)) cfg.BiosOnDisplayOff = b;
                     }
                     else if (k.Equals("Level", StringComparison.OrdinalIgnoreCase))
                     {
@@ -234,7 +242,8 @@ namespace ThinkFanControl
                 lines.Add("LowBatteryRecoveryPercent=" + LowBatteryRecoveryPercent);
                 lines.Add("MaxConsecutiveEcErrors=" + MaxConsecutiveEcErrors);
                 lines.Add("PauseLenovoThermalService=" + PauseLenovoThermalService);
-                lines.Add("# Curva Smart: Level=TempC,Nivel (0-7 o 64=Max)");
+                lines.Add("BiosOnDisplayOff=" + BiosOnDisplayOff);
+                lines.Add("# Curva Smart: Level=TempC,Nivel (0-7 o 64=Turbo/Max)");
                 foreach (FanCurveStep s in SmartCurve)
                 {
                     lines.Add("Level=" + s.TempC + "," + s.Level);

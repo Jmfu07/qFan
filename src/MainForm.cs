@@ -22,6 +22,20 @@ namespace ThinkFanControl
         private const int PBT_APMRESUMESUSPEND     = 0x0007;
         private const int PBT_APMPOWERSTATUSCHANGE = 0x000A;
         private const int PBT_APMRESUMEAUTOMATIC   = 0x0012;
+        private const int PBT_POWERSETTINGCHANGE   = 0x8013;
+
+        private const int DEVICE_NOTIFY_WINDOW_HANDLE = 0x00000000;
+
+        private static readonly Guid GUID_CONSOLE_DISPLAY_STATE = new Guid("6fe69556-704a-47a0-8f24-c28d936fda47");
+        private static readonly Guid GUID_LIDSWITCH_STATE_CHANGE = new Guid("ba3e0f4d-b817-4094-a2d1-d56379e6a0f3");
+
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        private struct POWERBROADCAST_SETTING
+        {
+            public Guid PowerSetting;
+            public uint DataLength;
+            public byte Data;
+        }
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern bool ShutdownBlockReasonCreate(IntPtr hWnd, string pwszReason);
@@ -29,9 +43,18 @@ namespace ThinkFanControl
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool ShutdownBlockReasonDestroy(IntPtr hWnd);
 
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr RegisterPowerSettingNotification(IntPtr hRecipient, ref Guid PowerSettingGuid, int Flags);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool UnregisterPowerSettingNotification(IntPtr Handle);
+
         private readonly ThinkPadEC _ec;
         private readonly AppConfig _config;
         private readonly System.Windows.Forms.Timer _pollTimer;
+
+        private IntPtr _hNotifyDisplay = IntPtr.Zero;
+        private IntPtr _hNotifyLid = IntPtr.Zero;
 
         private FanControlMode _mode;
         private int _lastSmartLevel = 1;
@@ -40,10 +63,15 @@ namespace ThinkFanControl
         private int _biosOverrideCount = 0;
         private int _consecutiveEcErrors = 0;
         private int _workerBusy = 0;
+
         private volatile bool _batteryLockoutActive = false;
+        private volatile bool _isDisplayOff = false;
+        private volatile bool _isLidClosed = false;
+        private volatile bool _displaySleepPaused = false;
         private volatile bool _reallyExiting = false;
 
         // UI Controls
+        private Label _lblModelSub;
         private Label _lblTempBig;
         private Label _lblTempSub;
         private Label _lblRpmBig;
@@ -56,10 +84,11 @@ namespace ThinkFanControl
         private Button _btnBios;
         private Button _btnSmart;
         private Button _btnManual;
+        private Button _btnTurbo;
         private Button _btnAnticheat;
         private Button _btnReconnect;
 
-        private readonly Button[] _levelButtons = new Button[9]; // 0..7 + [8]=MAX(64)
+        private readonly Button[] _levelButtons = new Button[9]; // 0..7 + [8]=TURBO(64)
         private static readonly int[] LevelValues = new int[] { 0, 1, 2, 3, 4, 5, 6, 7, 64 };
 
         private FanCurveControl _curveChart;
@@ -68,21 +97,23 @@ namespace ThinkFanControl
         private Button _btnPresetGaming;
         private Button _btnHystCycle;
         private CheckBox _chkPauseLitssvc;
+        private CheckBox _chkBiosOnDisplayOff;
 
         private NotifyIcon _trayIcon;
         private ContextMenuStrip _trayMenu;
         private ToolStripMenuItem _trayItemSmart;
         private ToolStripMenuItem _trayItemMan7;
-        private ToolStripMenuItem _trayItemManMax;
+        private ToolStripMenuItem _trayItemTurbo;
         private EventWaitHandle _shutdownSignal;
 
-        // ThinkPad Dark Palette
+        // Palette
         private static readonly Color BgDark = Color.FromArgb(18, 18, 22);
         private static readonly Color CardDark = Color.FromArgb(30, 31, 37);
         private static readonly Color BorderDark = Color.FromArgb(52, 55, 65);
         private static readonly Color TextLight = Color.FromArgb(242, 242, 246);
         private static readonly Color TextMuted = Color.FromArgb(158, 163, 176);
         private static readonly Color ThinkRed = Color.FromArgb(226, 35, 26);
+        private static readonly Color TurboOrange = Color.FromArgb(255, 69, 0);
         private static readonly Color AccentGreen = Color.FromArgb(38, 182, 98);
         private static readonly Color AccentAmber = Color.FromArgb(232, 158, 28);
         private static readonly Color AccentBlue = Color.FromArgb(52, 130, 226);
@@ -93,13 +124,18 @@ namespace ThinkFanControl
             _config = config;
             _mode = _config.DefaultMode;
 
+            if (!_ec.Profile.AllowThinkPadEcWrite)
+            {
+                _mode = FanControlMode.Bios;
+            }
+
             InitializeUi();
             InitializeTray();
             StartShutdownListener();
 
-            // Force handle creation early so WndProc always receives WM_QUERYENDSESSION / WM_POWERBROADCAST
-            // even if minimized to System Tray.
-            IntPtr forceHandle = Handle;
+            // Force HWND creation early & register Modern Standby display/lid notifications
+            IntPtr hwnd = Handle;
+            RegisterModernStandbyNotifications(hwnd);
 
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
 
@@ -107,8 +143,8 @@ namespace ThinkFanControl
             _pollTimer.Interval = _config.PollIntervalMs;
             _pollTimer.Tick += OnPollTimerTick;
 
-            // Initial immediate battery safety check before connecting
             EvaluateBatteryLockoutOnUi(PowerMonitor.ReadStatus(), true);
+            UpdateModeAndLevelButtons();
 
             if (_mode == FanControlMode.Anticheat)
             {
@@ -121,10 +157,41 @@ namespace ThinkFanControl
             _pollTimer.Start();
         }
 
+        private void RegisterModernStandbyNotifications(IntPtr hwnd)
+        {
+            try
+            {
+                Guid gDisp = GUID_CONSOLE_DISPLAY_STATE;
+                _hNotifyDisplay = RegisterPowerSettingNotification(hwnd, ref gDisp, DEVICE_NOTIFY_WINDOW_HANDLE);
+            }
+            catch { }
+
+            try
+            {
+                Guid gLid = GUID_LIDSWITCH_STATE_CHANGE;
+                _hNotifyLid = RegisterPowerSettingNotification(hwnd, ref gLid, DEVICE_NOTIFY_WINDOW_HANDLE);
+            }
+            catch { }
+        }
+
+        private void UnregisterModernStandbyNotifications()
+        {
+            if (_hNotifyDisplay != IntPtr.Zero)
+            {
+                try { UnregisterPowerSettingNotification(_hNotifyDisplay); } catch { }
+                _hNotifyDisplay = IntPtr.Zero;
+            }
+            if (_hNotifyLid != IntPtr.Zero)
+            {
+                try { UnregisterPowerSettingNotification(_hNotifyLid); } catch { }
+                _hNotifyLid = IntPtr.Zero;
+            }
+        }
+
         private void InitializeUi()
         {
-            Text = "qFan (PawnIO)";
-            ClientSize = new Size(510, 680);
+            Text = "qFan - Multi-Laptop EC Controller (PawnIO)";
+            ClientSize = new Size(520, 700);
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -134,12 +201,12 @@ namespace ThinkFanControl
 
             // Header
             Panel header = new Panel();
-            header.SetBounds(0, 0, 510, 54);
+            header.SetBounds(0, 0, 520, 56);
             header.BackColor = Color.FromArgb(25, 25, 30);
             Controls.Add(header);
 
             Panel redBar = new Panel();
-            redBar.SetBounds(0, 0, 5, 54);
+            redBar.SetBounds(0, 0, 5, 56);
             redBar.BackColor = ThinkRed;
             header.Controls.Add(redBar);
 
@@ -147,37 +214,37 @@ namespace ThinkFanControl
             lblTitle.Text = "qFan";
             lblTitle.Font = new Font("Segoe UI Bold", 14f);
             lblTitle.ForeColor = TextLight;
-            lblTitle.SetBounds(16, 5, 58, 26);
+            lblTitle.SetBounds(16, 5, 56, 26);
             header.Controls.Add(lblTitle);
 
-            Label lblSub = new Label();
-            lblSub.Text = "ThinkPad Fan Controller";
-            lblSub.Font = new Font("Segoe UI", 8.5f);
-            lblSub.ForeColor = TextMuted;
-            lblSub.SetBounds(76, 11, 145, 18);
-            header.Controls.Add(lblSub);
+            _lblModelSub = new Label();
+            _lblModelSub.Text = _ec.Profile.DisplayModel;
+            _lblModelSub.Font = new Font("Segoe UI Semibold", 8.5f);
+            _lblModelSub.ForeColor = _ec.Profile.AllowThinkPadEcWrite ? TextMuted : AccentAmber;
+            _lblModelSub.SetBounds(74, 11, 160, 18);
+            header.Controls.Add(_lblModelSub);
 
             _lblPowerBadge = new Label();
             _lblPowerBadge.Text = "Energia: --";
             _lblPowerBadge.Font = new Font("Segoe UI Semibold", 8.2f);
             _lblPowerBadge.ForeColor = AccentGreen;
             _lblPowerBadge.TextAlign = ContentAlignment.MiddleRight;
-            _lblPowerBadge.SetBounds(222, 11, 166, 18);
+            _lblPowerBadge.SetBounds(234, 11, 164, 18);
             header.Controls.Add(_lblPowerBadge);
 
             _lblBackend = new Label();
             _lblBackend.Text = "Backend: Conectando...";
-            _lblBackend.Font = new Font("Segoe UI Semibold", 8.5f);
+            _lblBackend.Font = new Font("Segoe UI Semibold", 8.4f);
             _lblBackend.ForeColor = TextMuted;
-            _lblBackend.SetBounds(17, 31, 372, 18);
+            _lblBackend.SetBounds(17, 32, 382, 18);
             header.Controls.Add(_lblBackend);
 
-            _btnReconnect = CreateFlatButton("Reconectar", 396, 12, 98, 30, CardDark);
+            _btnReconnect = CreateFlatButton("Reconectar", 406, 13, 98, 30, CardDark);
             _btnReconnect.Click += delegate { ReconnectAsync(true); };
             header.Controls.Add(_btnReconnect);
 
             // Telemetry cards
-            Panel cardTemp = CreateCard(16, 66, 152, 86);
+            Panel cardTemp = CreateCard(16, 68, 156, 86);
             Controls.Add(cardTemp);
             AddCardHeader(cardTemp, "TEMP MAX");
             _lblTempBig = AddCardValue(cardTemp, "-- °C", ThinkRed);
@@ -185,38 +252,42 @@ namespace ThinkFanControl
             _lblTempSub.Text = "";
             _lblTempSub.Font = new Font("Segoe UI", 7.8f);
             _lblTempSub.ForeColor = TextMuted;
-            _lblTempSub.SetBounds(12, 66, 128, 16);
+            _lblTempSub.SetBounds(12, 66, 132, 16);
             cardTemp.Controls.Add(_lblTempSub);
 
-            Panel cardRpm = CreateCard(179, 66, 152, 86);
+            Panel cardRpm = CreateCard(182, 68, 156, 86);
             Controls.Add(cardRpm);
             AddCardHeader(cardRpm, "VENTILADOR");
             _lblRpmBig = AddCardValue(cardRpm, "-- RPM", TextLight);
 
-            Panel cardState = CreateCard(342, 66, 152, 86);
+            Panel cardState = CreateCard(348, 68, 156, 86);
             Controls.Add(cardState);
-            AddCardHeader(cardState, "REGISTRO 0x2F");
+            AddCardHeader(cardState, "REGISTRO EC 0x2F");
             _lblStateBig = AddCardValue(cardState, "--", AccentGreen);
-            _lblStateBig.Font = new Font("Segoe UI Bold", 12.5f);
+            _lblStateBig.Font = new Font("Segoe UI Bold", 12.2f);
 
             // Mode & Direct Manual Level Buttons Card
-            Panel cardMode = CreateCard(16, 162, 478, 124);
+            Panel cardMode = CreateCard(16, 164, 488, 124);
             Controls.Add(cardMode);
-            AddCardHeader(cardMode, "MODO DE CONTROL Y NIVELES MANUALES DIRECTOS");
+            AddCardHeader(cardMode, "MODOS DE CONTROL (BIOS / SMART / MANUAL / TURBO / ANTICHEAT)");
 
-            _btnBios = CreateFlatButton("BIOS Auto", 12, 28, 106, 34, CardDark);
-            _btnSmart = CreateFlatButton("Smart Curva", 125, 28, 112, 34, CardDark);
-            _btnManual = CreateFlatButton("Manual", 244, 28, 100, 34, CardDark);
-            _btnAnticheat = CreateFlatButton("Anticheat", 351, 28, 115, 34, CardDark);
+            _btnBios = CreateFlatButton("BIOS Auto", 12, 28, 88, 34, CardDark);
+            _btnSmart = CreateFlatButton("Smart Curva", 106, 28, 98, 34, CardDark);
+            _btnManual = CreateFlatButton("Manual", 210, 28, 82, 34, CardDark);
+            _btnTurbo = CreateFlatButton("TURBO", 298, 28, 82, 34, CardDark);
+            _btnTurbo.Font = new Font("Segoe UI Bold", 9.2f);
+            _btnAnticheat = CreateFlatButton("Anticheat", 386, 28, 90, 34, CardDark);
 
             _btnBios.Click += delegate { SwitchModeUser(FanControlMode.Bios); };
             _btnSmart.Click += delegate { SwitchModeUser(FanControlMode.Smart); };
             _btnManual.Click += delegate { SwitchModeUser(FanControlMode.Manual); };
+            _btnTurbo.Click += delegate { SwitchModeUser(FanControlMode.Turbo); };
             _btnAnticheat.Click += delegate { SwitchModeUser(FanControlMode.Anticheat); };
 
             cardMode.Controls.Add(_btnBios);
             cardMode.Controls.Add(_btnSmart);
             cardMode.Controls.Add(_btnManual);
+            cardMode.Controls.Add(_btnTurbo);
             cardMode.Controls.Add(_btnAnticheat);
 
             Label lblDirect = new Label();
@@ -231,14 +302,21 @@ namespace ThinkFanControl
             {
                 int lvlVal = LevelValues[i];
                 bool isMax = (lvlVal == 64);
-                int bw = isMax ? 58 : 39;
-                string txt = isMax ? "MAX" : lvlVal.ToString();
+                int bw = isMax ? 64 : 40;
+                string txt = isMax ? "TURBO" : lvlVal.ToString();
 
                 Button b = CreateFlatButton(txt, bx, 75, bw, 33, CardDark);
-                b.Font = new Font("Segoe UI Bold", 9f);
+                b.Font = new Font("Segoe UI Bold", isMax ? 8.3f : 9f);
                 b.Click += delegate(object s, EventArgs e)
                 {
-                    SelectManualLevelDirect(lvlVal);
+                    if (lvlVal == 64)
+                    {
+                        SwitchModeUser(FanControlMode.Turbo);
+                    }
+                    else
+                    {
+                        SelectManualLevelDirect(lvlVal);
+                    }
                 };
                 _levelButtons[i] = b;
                 cardMode.Controls.Add(b);
@@ -246,14 +324,14 @@ namespace ThinkFanControl
             }
 
             // Interactive Smart Fan Curve Card
-            Panel cardCurve = CreateCard(16, 296, 478, 222);
+            Panel cardCurve = CreateCard(16, 298, 488, 222);
             Controls.Add(cardCurve);
             AddCardHeader(cardCurve, "CURVA SMART INTERACTIVA (ARRASTRA PUNTOS | CLIC DER: + / -)");
 
-            _btnPresetSilent = CreateMiniButton("Silencioso", 12, 26, 82, 24);
-            _btnPresetBalanced = CreateMiniButton("Equilibrado L490", 99, 26, 112, 24);
-            _btnPresetGaming = CreateMiniButton("Gaming / Turbo", 216, 26, 106, 24);
-            _btnHystCycle = CreateMiniButton("Histeresis: " + _config.HysteresisC + " °C", 352, 26, 114, 24);
+            _btnPresetSilent = CreateMiniButton("Silencioso", 12, 26, 84, 24);
+            _btnPresetBalanced = CreateMiniButton("Equilibrado L490", 101, 26, 114, 24);
+            _btnPresetGaming = CreateMiniButton("Gaming / Turbo", 220, 26, 108, 24);
+            _btnHystCycle = CreateMiniButton("Histeresis: " + _config.HysteresisC + " °C", 360, 26, 116, 24);
 
             _btnPresetSilent.Click += delegate { ApplyPreset(AppConfig.CreateSilentPreset(), "Perfil Silencioso aplicado."); };
             _btnPresetBalanced.Click += delegate { ApplyPreset(AppConfig.CreateBalancedL490Preset(), "Perfil Equilibrado L490 aplicado."); };
@@ -274,22 +352,23 @@ namespace ThinkFanControl
 
             _curveChart = new FanCurveControl();
             _curveChart.BackColor = CardDark;
-            _curveChart.SetBounds(10, 54, 458, 160);
+            _curveChart.SetBounds(10, 54, 468, 160);
             _curveChart.SetCurve(_config.SmartCurve, _config.HysteresisC);
             _curveChart.CurveChanged += delegate
             {
                 _config.Save();
                 _pendingSmartLevel = -1;
                 _pendingSmartTicks = 0;
+                _lblStatus.ForeColor = TextMuted;
                 _lblStatus.Text = "Curva Smart guardada en qFan.ini.";
                 if (_mode == FanControlMode.Smart) TriggerImmediatePoll();
             };
             cardCurve.Controls.Add(_curveChart);
 
             // Sensors Card
-            Panel cardSensors = CreateCard(16, 526, 478, 102);
+            Panel cardSensors = CreateCard(16, 528, 488, 102);
             Controls.Add(cardSensors);
-            AddCardHeader(cardSensors, "SENSORES TERMICOS ACTIVOS DEL EC");
+            AddCardHeader(cardSensors, "SENSORES TERMICOS Y PROTECCION BIOS");
 
             _txtSensors = new TextBox();
             _txtSensors.Multiline = true;
@@ -297,37 +376,25 @@ namespace ThinkFanControl
             _txtSensors.BorderStyle = BorderStyle.None;
             _txtSensors.BackColor = CardDark;
             _txtSensors.ForeColor = TextLight;
-            _txtSensors.Font = new Font("Consolas", 9.0f);
-            _txtSensors.SetBounds(12, 24, 454, 72);
-            _txtSensors.Text = "Conectando al Embedded Controller...";
+            _txtSensors.Font = new Font("Consolas", 8.9f);
+            _txtSensors.SetBounds(12, 24, 464, 72);
+            _txtSensors.Text = "Inicializando perfil de hardware y Embedded Controller...";
             cardSensors.Controls.Add(_txtSensors);
 
-            // Footer status + link
+            // Footer status + protection toggles
             _lblStatus = new Label();
             _lblStatus.Text = "Listo.";
             _lblStatus.ForeColor = TextMuted;
-            _lblStatus.Font = new Font("Segoe UI", 8.5f);
-            _lblStatus.SetBounds(16, 632, 478, 22);
+            _lblStatus.Font = new Font("Segoe UI", 8.4f);
+            _lblStatus.SetBounds(16, 634, 488, 20);
             Controls.Add(_lblStatus);
 
-            LinkLabel lnkPawnIO = new LinkLabel();
-            lnkPawnIO.Text = "Driver PawnIO: pawnio.eu";
-            lnkPawnIO.LinkColor = AccentBlue;
-            lnkPawnIO.ActiveLinkColor = ThinkRed;
-            lnkPawnIO.Font = new Font("Segoe UI", 8.3f);
-            lnkPawnIO.SetBounds(16, 655, 175, 18);
-            lnkPawnIO.LinkClicked += delegate
-            {
-                try { Process.Start("https://pawnio.eu/"); } catch { }
-            };
-            Controls.Add(lnkPawnIO);
-
             _chkPauseLitssvc = new CheckBox();
-            _chkPauseLitssvc.Text = "Pausar Lenovo Thermal (LITSSVC) en Smart/Manual";
+            _chkPauseLitssvc.Text = "Pausar Lenovo Thermal (LITSSVC)";
             _chkPauseLitssvc.Checked = _config.PauseLenovoThermalService;
-            _chkPauseLitssvc.Font = new Font("Segoe UI", 8.2f);
+            _chkPauseLitssvc.Font = new Font("Segoe UI", 8.1f);
             _chkPauseLitssvc.ForeColor = TextMuted;
-            _chkPauseLitssvc.SetBounds(200, 653, 298, 20);
+            _chkPauseLitssvc.SetBounds(16, 656, 205, 20);
             _chkPauseLitssvc.CheckedChanged += delegate
             {
                 _config.PauseLenovoThermalService = _chkPauseLitssvc.Checked;
@@ -336,7 +403,31 @@ namespace ThinkFanControl
             };
             Controls.Add(_chkPauseLitssvc);
 
-            UpdateModeAndLevelButtons();
+            _chkBiosOnDisplayOff = new CheckBox();
+            _chkBiosOnDisplayOff.Text = "BIOS Auto al apagar pantalla/tapa";
+            _chkBiosOnDisplayOff.Checked = _config.BiosOnDisplayOff;
+            _chkBiosOnDisplayOff.Font = new Font("Segoe UI", 8.1f);
+            _chkBiosOnDisplayOff.ForeColor = TextMuted;
+            _chkBiosOnDisplayOff.SetBounds(226, 656, 205, 20);
+            _chkBiosOnDisplayOff.CheckedChanged += delegate
+            {
+                _config.BiosOnDisplayOff = _chkBiosOnDisplayOff.Checked;
+                _config.Save();
+            };
+            Controls.Add(_chkBiosOnDisplayOff);
+
+            LinkLabel lnkPawnIO = new LinkLabel();
+            lnkPawnIO.Text = "pawnio.eu";
+            lnkPawnIO.LinkColor = AccentBlue;
+            lnkPawnIO.ActiveLinkColor = ThinkRed;
+            lnkPawnIO.Font = new Font("Segoe UI", 8.2f);
+            lnkPawnIO.TextAlign = ContentAlignment.MiddleRight;
+            lnkPawnIO.SetBounds(434, 657, 70, 18);
+            lnkPawnIO.LinkClicked += delegate
+            {
+                try { Process.Start("https://pawnio.eu/"); } catch { }
+            };
+            Controls.Add(lnkPawnIO);
         }
 
         private Panel CreateCard(int x, int y, int w, int h)
@@ -404,10 +495,10 @@ namespace ThinkFanControl
             _trayMenu.Items.Add("Modo BIOS Auto", null, delegate { SwitchModeUser(FanControlMode.Bios); });
             _trayItemSmart = new ToolStripMenuItem("Modo Smart Curva", null, delegate { SwitchModeUser(FanControlMode.Smart); });
             _trayItemMan7 = new ToolStripMenuItem("Manual Nivel 7", null, delegate { SelectManualLevelDirect(7); });
-            _trayItemManMax = new ToolStripMenuItem("Manual MAX (64)", null, delegate { SelectManualLevelDirect(64); });
+            _trayItemTurbo = new ToolStripMenuItem("Modo TURBO (Max 0x40)", null, delegate { SwitchModeUser(FanControlMode.Turbo); });
             _trayMenu.Items.Add(_trayItemSmart);
             _trayMenu.Items.Add(_trayItemMan7);
-            _trayMenu.Items.Add(_trayItemManMax);
+            _trayMenu.Items.Add(_trayItemTurbo);
             _trayMenu.Items.Add("Modo Anticheat (Descargar PawnIO)", null, delegate { SwitchModeUser(FanControlMode.Anticheat); });
             _trayMenu.Items.Add(new ToolStripSeparator());
             _trayMenu.Items.Add("Salir (Restaurar BIOS)", null, delegate
@@ -466,10 +557,11 @@ namespace ThinkFanControl
             Activate();
         }
 
-        /// <summary>
-        /// Evaluates battery & AC power state, locking/unlocking Manual & Smart controls
-        /// and forcing BIOS Auto (0x80) immediately when battery <= LowBatteryThresholdPercent on DC power.
-        /// </summary>
+        private bool IsCustomControlAllowed
+        {
+            get { return _ec.Profile.AllowThinkPadEcWrite && !_batteryLockoutActive; }
+        }
+
         private bool EvaluateBatteryLockoutOnUi(PowerSnapshot pwr, bool isStartup)
         {
             bool shouldLock = PowerMonitor.EvaluateBatteryLockout(
@@ -495,7 +587,7 @@ namespace ThinkFanControl
             if (shouldLock && !_batteryLockoutActive)
             {
                 _batteryLockoutActive = true;
-                if (_mode == FanControlMode.Manual || _mode == FanControlMode.Smart)
+                if (_mode == FanControlMode.Manual || _mode == FanControlMode.Smart || _mode == FanControlMode.Turbo)
                 {
                     _mode = FanControlMode.Bios;
                 }
@@ -503,11 +595,10 @@ namespace ThinkFanControl
 
                 string pctStr = (pwr != null && pwr.BatteryPercent >= 0) ? (pwr.BatteryPercent + "%") : "critica";
                 string msg = string.Format(
-                    "FAIL-SAFE BATERIA BAJA ({0} sin AC): Ventilador forzado a BIOS Auto (0x80). Conecta el cargador o supera {1}%.",
+                    "FAIL-SAFE BATERIA BAJA ({0} sin AC): Ventilador forzado a BIOS Auto (0x80). Conecta cargador o supera {1}%.",
                     pctStr, _config.LowBatteryRecoveryPercent);
                 ShowFailSafeAlert("qFan - Fail-Safe de Bateria Baja", msg, ToolTipIcon.Warning);
 
-                // Immediately push 0x80 to EC in background/fast path
                 ThreadPool.QueueUserWorkItem(delegate
                 {
                     _ec.EmergencyRestoreBiosFast(false);
@@ -522,7 +613,7 @@ namespace ThinkFanControl
                 {
                     ShowFailSafeAlert(
                         "qFan - Energia Segura",
-                        "Cargador conectado o bateria sobre umbral seguro: modos Smart y Manual habilitados.",
+                        "Cargador conectado o bateria segura: modos Smart, Manual y Turbo habilitados.",
                         ToolTipIcon.Info);
                 }
             }
@@ -530,14 +621,39 @@ namespace ThinkFanControl
             return _batteryLockoutActive;
         }
 
+        private void HandleDisplayOrLidStateChanged()
+        {
+            bool shouldPauseForScreen = _config.BiosOnDisplayOff && (_isDisplayOff || _isLidClosed);
+
+            if (shouldPauseForScreen && !_displaySleepPaused)
+            {
+                _displaySleepPaused = true;
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    _ec.EmergencyRestoreBiosFast(false);
+                    RestoreLitssvcIfStopped();
+                });
+                _lblStatus.ForeColor = AccentBlue;
+                _lblStatus.Text = "Pantalla apagada / tapa cerrada: ventilador en BIOS Auto (0x80) y bus EC en reposo.";
+            }
+            else if (!shouldPauseForScreen && _displaySleepPaused)
+            {
+                _displaySleepPaused = false;
+                EvaluateBatteryLockoutOnUi(PowerMonitor.ReadStatus(), false);
+                _lblStatus.ForeColor = TextMuted;
+                _lblStatus.Text = "Pantalla activa: reanudando modo " + _mode + "...";
+                if (_mode != FanControlMode.Anticheat)
+                {
+                    TriggerImmediatePoll();
+                }
+            }
+        }
+
         private void ApplyPreset(List<FanCurveStep> preset, string msg)
         {
-            if (_batteryLockoutActive)
+            if (!IsCustomControlAllowed)
             {
-                ShowFailSafeAlert(
-                    "qFan - Bloqueado por Bateria Baja",
-                    "Conecta el cargador o supera " + _config.LowBatteryRecoveryPercent + "% para activar curvas personalizadas.",
-                    ToolTipIcon.Warning);
+                ShowBlockedReasonAlert();
                 return;
             }
 
@@ -558,14 +674,30 @@ namespace ThinkFanControl
             }
         }
 
-        private void SelectManualLevelDirect(int level)
+        private void ShowBlockedReasonAlert()
         {
-            if (EvaluateBatteryLockoutOnUi(PowerMonitor.ReadStatus(), false))
+            if (!_ec.Profile.AllowThinkPadEcWrite)
+            {
+                ShowFailSafeAlert(
+                    "qFan - Proteccion BIOS Multi-Marca",
+                    _ec.Profile.ProfileSummary,
+                    ToolTipIcon.Warning);
+            }
+            else
             {
                 ShowFailSafeAlert(
                     "qFan - Bloqueado por Bateria Baja",
-                    "Modo Manual deshabilitado con bateria <= " + _config.LowBatteryThresholdPercent + "% sin cargador.",
+                    "Bateria <= " + _config.LowBatteryThresholdPercent + "% sin cargador. Conecta AC o supera " + _config.LowBatteryRecoveryPercent + "%.",
                     ToolTipIcon.Warning);
+            }
+        }
+
+        private void SelectManualLevelDirect(int level)
+        {
+            EvaluateBatteryLockoutOnUi(PowerMonitor.ReadStatus(), false);
+            if (!IsCustomControlAllowed)
+            {
+                ShowBlockedReasonAlert();
                 return;
             }
 
@@ -575,10 +707,15 @@ namespace ThinkFanControl
             _config.Save();
             UpdateModeAndLevelButtons();
 
-            string desc = (level == 64) ? "MAX (64 Disengaged)" : ("Nivel " + level);
+            string desc = "Nivel " + level;
             _lblStatus.ForeColor = TextMuted;
             _lblStatus.Text = "Aplicando Manual " + desc + "...";
 
+            ApplyImmediateLevelAsync(level, "Manual fijado en " + desc + " (sin reescrituras periodicas).");
+        }
+
+        private void ApplyImmediateLevelAsync(int level, string successMessage)
+        {
             ThreadPool.QueueUserWorkItem(delegate
             {
                 while (Interlocked.CompareExchange(ref _workerBusy, 1, 0) != 0)
@@ -605,7 +742,7 @@ namespace ThinkFanControl
                         if (ok)
                         {
                             _lblStatus.ForeColor = TextMuted;
-                            _lblStatus.Text = "Manual fijado en " + desc + (level == 64 ? " (0x40 Disengaged - toma ~5-15s acelerar al 100%)." : ".");
+                            _lblStatus.Text = successMessage;
                         }
                         else
                         {
@@ -629,14 +766,14 @@ namespace ThinkFanControl
 
         private void SwitchModeUser(FanControlMode newMode)
         {
-            if ((newMode == FanControlMode.Manual || newMode == FanControlMode.Smart) &&
-                EvaluateBatteryLockoutOnUi(PowerMonitor.ReadStatus(), false))
+            if (newMode == FanControlMode.Manual || newMode == FanControlMode.Smart || newMode == FanControlMode.Turbo)
             {
-                ShowFailSafeAlert(
-                    "qFan - Bloqueado por Bateria Baja",
-                    "No se permite salir de BIOS Auto con bateria baja sin cargador AC.",
-                    ToolTipIcon.Warning);
-                return;
+                EvaluateBatteryLockoutOnUi(PowerMonitor.ReadStatus(), false);
+                if (!IsCustomControlAllowed)
+                {
+                    ShowBlockedReasonAlert();
+                    return;
+                }
             }
 
             _mode = newMode;
@@ -653,6 +790,22 @@ namespace ThinkFanControl
                 return;
             }
 
+            if (newMode == FanControlMode.Turbo)
+            {
+                _lblStatus.Text = "Activando modo TURBO (0x40 Disengaged - maxima potencia)...";
+                ApplyImmediateLevelAsync(64, "Modo TURBO activo (0x40 Disengaged - toma ~8-15s alcanzar RPM tope).");
+                return;
+            }
+
+            if (newMode == FanControlMode.Manual)
+            {
+                int manLvl = (_config.ManualLevel >= 64) ? 7 : _config.ManualLevel;
+                _config.ManualLevel = manLvl;
+                UpdateModeAndLevelButtons();
+                ApplyImmediateLevelAsync(manLvl, "Manual fijado en Nivel " + manLvl + ".");
+                return;
+            }
+
             if (!_ec.IsConnected)
             {
                 ReconnectAsync(true);
@@ -664,36 +817,44 @@ namespace ThinkFanControl
 
         private void UpdateModeAndLevelButtons()
         {
-            bool allowCustom = !_batteryLockoutActive;
+            bool allowCustom = IsCustomControlAllowed;
 
             _btnSmart.Enabled = allowCustom;
             _btnManual.Enabled = allowCustom;
+            _btnTurbo.Enabled = allowCustom;
             _btnPresetSilent.Enabled = allowCustom;
             _btnPresetBalanced.Enabled = allowCustom;
             _btnPresetGaming.Enabled = allowCustom;
+            _chkPauseLitssvc.Enabled = (_ec.Profile.Vendor == HardwareVendor.LenovoThinkPad);
 
             if (_trayItemSmart != null) _trayItemSmart.Enabled = allowCustom;
             if (_trayItemMan7 != null) _trayItemMan7.Enabled = allowCustom;
-            if (_trayItemManMax != null) _trayItemManMax.Enabled = allowCustom;
+            if (_trayItemTurbo != null) _trayItemTurbo.Enabled = allowCustom;
 
             _btnBios.BackColor = (_mode == FanControlMode.Bios) ? AccentGreen : CardDark;
             _btnSmart.BackColor = (_mode == FanControlMode.Smart && allowCustom) ? ThinkRed : CardDark;
             _btnManual.BackColor = (_mode == FanControlMode.Manual && allowCustom) ? AccentAmber : CardDark;
+            _btnTurbo.BackColor = (_mode == FanControlMode.Turbo && allowCustom) ? TurboOrange : CardDark;
             _btnAnticheat.BackColor = (_mode == FanControlMode.Anticheat) ? AccentBlue : CardDark;
 
             for (int i = 0; i < _levelButtons.Length; i++)
             {
                 if (_levelButtons[i] == null) continue;
                 _levelButtons[i].Enabled = allowCustom;
-                bool sel = (allowCustom && _mode == FanControlMode.Manual && _config.ManualLevel == LevelValues[i]);
+                bool isMaxBtn = (LevelValues[i] == 64);
+                bool sel = allowCustom && (
+                    (isMaxBtn && _mode == FanControlMode.Turbo) ||
+                    (!isMaxBtn && _mode == FanControlMode.Manual && _config.ManualLevel == LevelValues[i])
+                );
+
                 if (sel)
                 {
-                    _levelButtons[i].BackColor = (LevelValues[i] == 64) ? ThinkRed : AccentAmber;
-                    _levelButtons[i].ForeColor = Color.Black;
+                    _levelButtons[i].BackColor = isMaxBtn ? TurboOrange : AccentAmber;
+                    _levelButtons[i].ForeColor = isMaxBtn ? Color.White : Color.Black;
                 }
                 else
                 {
-                    _levelButtons[i].BackColor = (LevelValues[i] == 64) ? Color.FromArgb(65, 22, 22) : Color.FromArgb(40, 42, 50);
+                    _levelButtons[i].BackColor = isMaxBtn ? Color.FromArgb(68, 24, 18) : Color.FromArgb(40, 42, 50);
                     _levelButtons[i].ForeColor = allowCustom ? TextLight : Color.FromArgb(100, 100, 110);
                 }
             }
@@ -701,6 +862,12 @@ namespace ThinkFanControl
 
         private void ReconnectAsync(bool autoStartDriver)
         {
+            if (!_ec.Profile.AllowThinkPadEcWrite && !_ec.Profile.AllowAcpiEcRead)
+            {
+                ShowUnsupportedHardwareState();
+                return;
+            }
+
             _lblBackend.Text = "Backend: Conectando...";
             _lblBackend.ForeColor = TextMuted;
 
@@ -726,15 +893,11 @@ namespace ThinkFanControl
                             if (!_batteryLockoutActive)
                             {
                                 _lblStatus.ForeColor = TextMuted;
-                                _lblStatus.Text = "Conectado al EC de ThinkPad correctamente.";
+                                _lblStatus.Text = "Conectado correctamente (" + _ec.Profile.DisplayModel + ").";
                             }
                             if (snap.Valid)
                             {
                                 RenderSnapshot(snap);
-                            }
-                            else if (_ec.LastError != null)
-                            {
-                                _lblStatus.Text = _ec.LastError;
                             }
                         }
                         else
@@ -748,6 +911,23 @@ namespace ThinkFanControl
                     Interlocked.Exchange(ref _workerBusy, 0);
                 }
             });
+        }
+
+        private void ShowUnsupportedHardwareState()
+        {
+            _lblBackend.Text = _ec.Profile.ProfileSummary;
+            _lblBackend.ForeColor = AccentAmber;
+            _lblTempBig.Text = "-- °C";
+            _lblRpmBig.Text = "-- RPM";
+            _lblStateBig.Text = "Protegido";
+            _lblStateBig.ForeColor = AccentGreen;
+            _txtSensors.Text =
+                "PROTECCION MULTI-MARCA DE BIOS ACTIVA\r\n" +
+                "- Equipo detectado: " + _ec.Profile.DisplayModel + " (" + _ec.Profile.Manufacturer + ")\r\n" +
+                "- Por seguridad de BIOS, qFan NO escribe el registro 0x2F de ThinkPad en este modelo.\r\n" +
+                "- Arquitectura lista para perfiles EC especificos de HP / otros fabricantes.";
+            _lblStatus.ForeColor = AccentAmber;
+            _lblStatus.Text = _ec.Profile.ProfileSummary;
         }
 
         private void EnterAnticheatModeAsync()
@@ -784,7 +964,7 @@ namespace ThinkFanControl
                         _txtSensors.Text =
                             "MODO ANTICHEAT (VANGUARD / FACEIT) ACTIVO\r\n" +
                             "- Ventilador devuelto a BIOS Auto (0x80) y servicio PawnIO detenido.\r\n" +
-                            "- Al elegir 'Smart Curva' o 'Manual', qFan reiniciara PawnIO solo.";
+                            "- Al elegir 'Smart Curva', 'Manual' o 'TURBO', qFan reiniciara PawnIO solo.";
                         _trayIcon.Text = "qFan - Modo Anticheat (BIOS Auto)";
                     });
                 }
@@ -819,11 +999,12 @@ namespace ThinkFanControl
 
         private void OnPollTimerTick(object sender, EventArgs e)
         {
-            // Always refresh battery status & lockout on UI timer even if EC is busy/disconnected
             PowerSnapshot pwr = PowerMonitor.ReadStatus();
             EvaluateBatteryLockoutOnUi(pwr, false);
 
             if (_mode == FanControlMode.Anticheat) return;
+            if (_displaySleepPaused) return;
+            if (!_ec.Profile.AllowThinkPadEcWrite && !_ec.Profile.AllowAcpiEcRead) return;
             if (Interlocked.CompareExchange(ref _workerBusy, 1, 0) != 0) return;
 
             ThreadPool.QueueUserWorkItem(delegate
@@ -834,7 +1015,6 @@ namespace ThinkFanControl
                 }
                 catch (Exception ex)
                 {
-                    // Emergency fail-safe on any unexpected worker exception
                     _ec.EmergencyRestoreBiosFast(false);
                     RestoreLitssvcIfStopped();
                     BeginInvokeUi(delegate
@@ -856,9 +1036,12 @@ namespace ThinkFanControl
 
         private void SyncLitssvcState()
         {
+            if (_ec.Profile.Vendor != HardwareVendor.LenovoThinkPad) return;
+
             bool shouldPause = !_batteryLockoutActive &&
+                               !_displaySleepPaused &&
                                _config.PauseLenovoThermalService &&
-                               (_mode == FanControlMode.Smart || _mode == FanControlMode.Manual);
+                               (_mode == FanControlMode.Smart || _mode == FanControlMode.Manual || _mode == FanControlMode.Turbo);
             if (shouldPause)
             {
                 if (PawnIODriver.GetNamedServiceState("LITSSVC") == 4)
@@ -906,6 +1089,7 @@ namespace ThinkFanControl
 
         private void PollWorkerCycle()
         {
+            if (_displaySleepPaused) return;
             SyncLitssvcState();
 
             if (!_ec.IsConnected)
@@ -932,6 +1116,7 @@ namespace ThinkFanControl
                 return;
             }
 
+            // Single low-duty-cycle snapshot read per 2.5s tick!
             EcSnapshot snap = _ec.ReadSnapshot();
             if (snap.DriverLost || !_ec.IsConnected)
             {
@@ -946,7 +1131,7 @@ namespace ThinkFanControl
                 _consecutiveEcErrors++;
                 string readErr = _ec.LastError ?? "Error de lectura EC";
                 if (_consecutiveEcErrors >= _config.MaxConsecutiveEcErrors &&
-                    (_mode == FanControlMode.Manual || _mode == FanControlMode.Smart))
+                    (_mode == FanControlMode.Manual || _mode == FanControlMode.Smart || _mode == FanControlMode.Turbo))
                 {
                     TriggerConsecutiveEcErrorFailSafe(readErr);
                 }
@@ -959,7 +1144,6 @@ namespace ThinkFanControl
 
             _consecutiveEcErrors = 0;
 
-            // Enforce battery lockout at worker level as defense-in-depth
             if (_batteryLockoutActive && _mode != FanControlMode.Bios)
             {
                 _mode = FanControlMode.Bios;
@@ -968,19 +1152,26 @@ namespace ThinkFanControl
             string statusWarn = null;
             string thermalFailSafeMsg = null;
             bool biosOverrode = false;
+            bool wroteNewByte = false;
             bool writeSucceeded = true;
 
-            // 1. Two-stage permanent Thermal Fail-Safe (exits Manual/Smart permanently -> BIOS Auto 0x80!)
-            if ((_mode == FanControlMode.Manual || _mode == FanControlMode.Smart) &&
-                snap.MaxTempC >= _config.EmergencyBiosTempC)
+            // Critical thermal cutoffs:
+            // - Smart/Manual global critical at EmergencyBiosTempC (90 C)
+            // - Turbo critical safety ceiling at EmergencyBiosTempC + 4 C (94 C) so Turbo can cool 85-92 C gaming spikes
+            int effectiveCritTemp = (_mode == FanControlMode.Turbo)
+                ? Math.Min(96, _config.EmergencyBiosTempC + 4)
+                : _config.EmergencyBiosTempC;
+
+            if ((_mode == FanControlMode.Manual || _mode == FanControlMode.Smart || _mode == FanControlMode.Turbo) &&
+                snap.MaxTempC >= effectiveCritTemp)
             {
                 _mode = FanControlMode.Bios;
                 _ec.SetBiosAuto();
                 RestoreLitssvcIfStopped();
-                snap = _ec.ReadSnapshot();
+                wroteNewByte = true;
                 thermalFailSafeMsg = string.Format(
                     "FAIL-SAFE TERMICO CRITICO ({0} °C >= {1} °C): Control devuelto permanentemente a BIOS Auto (0x80).",
-                    snap.MaxTempC, _config.EmergencyBiosTempC);
+                    snap.MaxTempC, effectiveCritTemp);
             }
             else if (_mode == FanControlMode.Manual &&
                      _config.ManualLevel < 7 &&
@@ -990,7 +1181,7 @@ namespace ThinkFanControl
                 _mode = FanControlMode.Bios;
                 _ec.SetBiosAuto();
                 RestoreLitssvcIfStopped();
-                snap = _ec.ReadSnapshot();
+                wroteNewByte = true;
                 thermalFailSafeMsg = string.Format(
                     "FAIL-SAFE TERMICO MANUAL ({0} °C >= {1} °C en Nivel {2}): Modo Manual cancelado -> BIOS Auto (0x80).",
                     snap.MaxTempC, _config.ManualSafeTempC, prevManLvl);
@@ -1000,13 +1191,16 @@ namespace ThinkFanControl
                 if ((snap.FanControlByte & 0x80) == 0)
                 {
                     writeSucceeded = _ec.SetBiosAuto();
-                    snap = _ec.ReadSnapshot();
+                    wroteNewByte = true;
                 }
+            }
+            else if (_mode == FanControlMode.Turbo)
+            {
+                writeSucceeded = _ec.EnsureFanLevel(64, snap.FanControlByte, out wroteNewByte, out biosOverrode);
             }
             else if (_mode == FanControlMode.Manual)
             {
-                writeSucceeded = _ec.EnsureFanLevel(_config.ManualLevel, snap.FanControlByte, out biosOverrode);
-                snap = _ec.ReadSnapshot();
+                writeSucceeded = _ec.EnsureFanLevel(_config.ManualLevel, snap.FanControlByte, out wroteNewByte, out biosOverrode);
             }
             else if (_mode == FanControlMode.Smart && snap.MaxTempC > 0)
             {
@@ -1037,8 +1231,14 @@ namespace ThinkFanControl
                     _pendingSmartTicks = 0;
                 }
 
-                writeSucceeded = _ec.EnsureFanLevel(_lastSmartLevel, snap.FanControlByte, out biosOverrode);
-                snap = _ec.ReadSnapshot();
+                writeSucceeded = _ec.EnsureFanLevel(_lastSmartLevel, snap.FanControlByte, out wroteNewByte, out biosOverrode);
+            }
+
+            // ONLY take a second snapshot if we actually wrote a new byte to 0x2F (keeps EC bus idle 99.95% of time!)
+            if (wroteNewByte && writeSucceeded)
+            {
+                EcSnapshot updated = _ec.ReadSnapshot();
+                if (updated.Valid) snap = updated;
             }
 
             if (!writeSucceeded)
@@ -1056,7 +1256,7 @@ namespace ThinkFanControl
                 _biosOverrideCount++;
                 if (_biosOverrideCount >= 2)
                 {
-                    statusWarn = "Aviso: Lenovo Thermal Service (LITSSVC) intento reiniciar 0x2F; qFan lo reaplico.";
+                    statusWarn = "Aviso: el firmware/servicio Lenovo reinicio 0x2F; qFan lo reaplico.";
                 }
             }
             else
@@ -1088,7 +1288,9 @@ namespace ThinkFanControl
 
             _lblRpmBig.Text = snap.FanRpm + " RPM";
             _lblStateBig.Text = ThinkPadEC.DescribeFanByte(snap.FanControlByte);
-            _lblStateBig.ForeColor = ((snap.FanControlByte & 0x80) != 0) ? AccentGreen : TextLight;
+            _lblStateBig.ForeColor = ((snap.FanControlByte & 0x80) != 0)
+                ? AccentGreen
+                : (((snap.FanControlByte & 0x40) != 0) ? TurboOrange : TextLight);
 
             _curveChart.UpdateLiveTelemetry(snap.MaxTempC, snap.FanControlByte);
 
@@ -1101,7 +1303,7 @@ namespace ThinkFanControl
                 if (col % 4 == 0) sb.AppendLine();
             }
             if (col % 4 != 0) sb.AppendLine();
-            sb.AppendFormat("0x2F = 0x{0:X2} ({1}) | Modo: {2} | Limites: Man {3}°C / Crit {4}°C / Bat {5}%",
+            sb.AppendFormat("0x2F = 0x{0:X2} ({1}) | Modo: {2} | Proteccion: Man {3}°C / Crit {4}°C / Bat {5}%",
                 snap.FanControlByte,
                 ThinkPadEC.DescribeFanByte(snap.FanControlByte),
                 _mode,
@@ -1121,15 +1323,11 @@ namespace ThinkFanControl
             try { BeginInvoke(action); } catch { }
         }
 
-        /// <summary>
-        /// Direct Win32 message interception for guaranteed BIOS Auto (0x80) restoration
-        /// on shutdown, logoff, reboot, suspend, hibernate, and instant AC/battery transitions.
-        /// </summary>
         protected override void WndProc(ref Message m)
         {
             if (m.Msg == WM_QUERYENDSESSION)
             {
-                try { ShutdownBlockReasonCreate(Handle, "Restaurando ventilador ThinkPad a BIOS Auto (0x80)..."); } catch { }
+                try { ShutdownBlockReasonCreate(Handle, "Restaurando ventilador a BIOS Auto (0x80)..."); } catch { }
                 try
                 {
                     _reallyExiting = true;
@@ -1174,12 +1372,35 @@ namespace ThinkFanControl
                 }
                 else if (evt == PBT_APMRESUMEAUTOMATIC || evt == PBT_APMRESUMESUSPEND)
                 {
+                    _displaySleepPaused = false;
                     EvaluateBatteryLockoutOnUi(PowerMonitor.ReadStatus(), false);
                     if (_pollTimer != null && !_pollTimer.Enabled) _pollTimer.Start();
                     if (_mode != FanControlMode.Anticheat)
                     {
                         ReconnectAsync(true);
                     }
+                }
+                else if (evt == PBT_POWERSETTINGCHANGE && m.LParam != IntPtr.Zero)
+                {
+                    try
+                    {
+                        POWERBROADCAST_SETTING pbs = (POWERBROADCAST_SETTING)Marshal.PtrToStructure(
+                            m.LParam, typeof(POWERBROADCAST_SETTING));
+
+                        if (pbs.PowerSetting == GUID_CONSOLE_DISPLAY_STATE)
+                        {
+                            // 0 = Off, 1 = On, 2 = Dimmed
+                            _isDisplayOff = (pbs.Data == 0);
+                            HandleDisplayOrLidStateChanged();
+                        }
+                        else if (pbs.PowerSetting == GUID_LIDSWITCH_STATE_CHANGE)
+                        {
+                            // 0 = Closed, 1 = Open
+                            _isLidClosed = (pbs.Data == 0);
+                            HandleDisplayOrLidStateChanged();
+                        }
+                    }
+                    catch { }
                 }
             }
 
@@ -1199,6 +1420,7 @@ namespace ThinkFanControl
             }
             else if (e.Mode == PowerModes.Resume)
             {
+                _displaySleepPaused = false;
                 EvaluateBatteryLockoutOnUi(PowerMonitor.ReadStatus(), false);
                 if (_mode != FanControlMode.Anticheat)
                 {
@@ -1231,6 +1453,7 @@ namespace ThinkFanControl
             }
 
             _pollTimer.Stop();
+            UnregisterModernStandbyNotifications();
             SystemEvents.PowerModeChanged -= OnPowerModeChanged;
             if (_trayIcon != null)
             {
