@@ -22,7 +22,8 @@ Controlador moderno de ventilador con arquitectura multi-marca (activo para **Le
   * **Restauración obligatoria a `BIOS Auto (0x80)`:** intercepta `WM_QUERYENDSESSION`, `WM_ENDSESSION`, `WM_POWERBROADCAST` (`PBT_APMSUSPEND`/`STANDBY`), `SetConsoleCtrlHandler`, `ProcessExit` y prioridad alta `SetProcessShutdownParameters(0x3FF)` con escritura de emergencia `< 50 ms`.
   * **Fail-safe de batería baja:** bloquea modos `Manual`, `Smart` y `TURBO` y fuerza `BIOS Auto (0x80)` si la batería cae a `<= 20%` sin cargador AC (se desbloquea solo al conectar cargador o superar `25%`).
   * **Fail-safe térmico en 2 etapas (sin ciclado):** cancela el modo `Manual` lento a `>= 85 °C` y fuerza retorno permanente a `BIOS Auto (0x80)` a `>= 90 °C` (`94 °C` en `TURBO`).
-  * **Escritura EC blindada:** whitelist exclusiva al registro `0x2F` (`0x00..0x07`, `0x40`, `0x80`), cero escrituras al registro `0x31`, mutex multi-proceso `Global\Access_EC` y recuperación a `BIOS Auto` ante `>= 3` errores seguidos del EC.
+  * **Escritura EC blindada:** whitelist exclusiva al registro `0x2F` (`0x00..0x07`, `0x40`, `0x80`), cero escrituras al registro `0x31`, mutex multi-proceso `Global\Access_EC` y recuperación a `BIOS Auto` ante `>= 5` errores seguidos del EC.
+* **Inicio automático con Windows (sin aviso UAC):** opción de 1 clic que registra la tarea programada `qFan_AutoStart` (`--minimized`) para arrancar silenciosamente en la bandeja del sistema tanto en AC como en batería aplicando de inmediato el modo guardado (ej. `Nivel 7`).
 * **Skill de seguridad incluida:** `.agents/skills/ec-bios-hardware-safety/SKILL.md`.
 
 ## Compilar manualmente

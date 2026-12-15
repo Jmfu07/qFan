@@ -930,6 +930,19 @@ namespace ThinkFanControl
                 {
                     SyncLitssvcState();
                     bool ok = _ec.Connect(autoStartDriver);
+                    if (ok && !_batteryLockoutActive && _ec.Profile.AllowThinkPadEcWrite)
+                    {
+                        if (_mode == FanControlMode.Manual)
+                        {
+                            _ec.SetManualLevelImmediate(_config.ManualLevel);
+                            Thread.Sleep(25);
+                        }
+                        else if (_mode == FanControlMode.Turbo)
+                        {
+                            _ec.SetManualLevelImmediate(64);
+                            Thread.Sleep(25);
+                        }
+                    }
                     EcSnapshot snap = ok ? _ec.ReadSnapshot() : new EcSnapshot();
                     BeginInvokeUi(delegate
                     {
@@ -942,15 +955,11 @@ namespace ThinkFanControl
                             if (!_batteryLockoutActive)
                             {
                                 _lblStatus.ForeColor = TextMuted;
-                                _lblStatus.Text = "Conectado correctamente (" + _ec.Profile.DisplayModel + ").";
+                                _lblStatus.Text = "Conectado correctamente (" + _ec.Profile.DisplayModel + ") - Modo " + _mode + ".";
                             }
                             if (snap.Valid)
                             {
                                 RenderSnapshot(snap);
-                            }
-                            if (IsCustomControlAllowed && (_mode == FanControlMode.Manual || _mode == FanControlMode.Turbo || _mode == FanControlMode.Smart))
-                            {
-                                TriggerImmediatePoll();
                             }
                         }
                         else
@@ -1335,7 +1344,8 @@ namespace ThinkFanControl
                     _lblStatus.Text = statusWarn;
                 }
                 else if (snap.Valid && thermalFailSafeMsg == null && !_batteryLockoutActive && !_displaySleepPaused &&
-                         _lblStatus.Text != null && _lblStatus.Text.IndexOf("sin lectura", StringComparison.OrdinalIgnoreCase) >= 0)
+                         (_lblStatus.ForeColor == AccentAmber ||
+                          (_lblStatus.Text != null && _lblStatus.Text.IndexOf("sin lectura", StringComparison.OrdinalIgnoreCase) >= 0)))
                 {
                     _lblStatus.ForeColor = TextMuted;
                     _lblStatus.Text = "Monitoreo activo (" + _ec.Profile.DisplayModel + ") - Modo " + _mode + ".";

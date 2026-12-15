@@ -746,17 +746,19 @@ namespace ThinkFanControl
                 ReadEcByteAtomic(REG_FAN_RPM_HI, out hi1, out r))
             {
                 int rpm = (hi1 << 8) | lo1;
-                // Reject obvious single-byte collision spikes (> 3500 RPM instantaneous jump when already spinning)
+                // Reject single-byte collision spikes (> 1200 RPM jump or sudden 0 RPM drop while spinning)
                 if (rpm >= 0 && rpm <= 10500)
                 {
-                    if (_lastKnownRpm > 0 && Math.Abs(rpm - _lastKnownRpm) > 3000)
+                    bool suspiciousJump = (_lastKnownRpm > 0 && Math.Abs(rpm - _lastKnownRpm) > 1200) ||
+                                          (rpm == 0 && _lastKnownRpm > 400);
+                    if (suspiciousJump)
                     {
                         byte lo2 = 0, hi2 = 0;
                         if (ReadEcByteAtomic(REG_FAN_RPM_LO, out lo2, out r) &&
                             ReadEcByteAtomic(REG_FAN_RPM_HI, out hi2, out r))
                         {
                             int rpm2 = (hi2 << 8) | lo2;
-                            if (rpm2 >= 0 && rpm2 <= 10500 && Math.Abs(rpm - rpm2) <= 400)
+                            if (rpm2 >= 0 && rpm2 <= 10500 && Math.Abs(rpm - rpm2) <= 350)
                             {
                                 return rpm2;
                             }
@@ -855,16 +857,34 @@ namespace ThinkFanControl
                     int prev = _sensorPrev[i];
                     if (prev == 0)
                     {
-                        // Brand-new sensor discovery: require paired read confirmation (|raw1 - raw2| <= 2)
-                        // so a single collided acpi.sys byte (e.g. 0x10 = 16 C on dead BAT2 slot) is NEVER accepted!
-                        byte raw2;
-                        if (!ReadEcByteAtomic(addr, out raw2, out r) ||
-                            raw2 <= 5 || raw2 >= 118 ||
-                            Math.Abs((int)raw1 - (int)raw2) > 2)
+                        // Brand-new sensor discovery: require paired read confirmation (|raw1 - raw2| <= 2, 12..115 C)
+                        // so ACPI EC Burst flag bytes (e.g. 0x10 = 16 C on dead BAT2 slot) are NEVER accepted.
+                        // For CPU (i == 0), retry paired confirmation up to 3 times so initial connect never misses.
+                        bool pairConfirmed = false;
+                        int pairTries = (i == 0) ? 3 : 1;
+                        for (int pt = 0; pt < pairTries; pt++)
+                        {
+                            byte raw2;
+                            if (raw1 >= 12 && raw1 <= 115 &&
+                                ReadEcByteAtomic(addr, out raw2, out r) &&
+                                raw2 >= 12 && raw2 <= 115 &&
+                                Math.Abs((int)raw1 - (int)raw2) <= 2)
+                            {
+                                raw1 = raw2;
+                                pairConfirmed = true;
+                                break;
+                            }
+
+                            if (pt + 1 < pairTries)
+                            {
+                                Thread.Sleep(12);
+                                ReadEcByteAtomic(addr, out raw1, out r);
+                            }
+                        }
+                        if (!pairConfirmed)
                         {
                             continue;
                         }
-                        raw1 = raw2;
                     }
                     else if (Math.Abs((int)raw1 - prev) > 6)
                     {
