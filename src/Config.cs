@@ -50,7 +50,7 @@ namespace ThinkFanControl
             EmergencyBiosTempC = 90;
             LowBatteryThresholdPercent = 20;
             LowBatteryRecoveryPercent = 25;
-            MaxConsecutiveEcErrors = 3;
+            MaxConsecutiveEcErrors = 5;
             PauseLenovoThermalService = true;
             BiosOnDisplayOff = true;
             SmartCurve = CreateBalancedL490Preset();

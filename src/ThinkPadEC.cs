@@ -55,9 +55,9 @@ namespace ThinkFanControl
         private const byte EC_STAT_IBF  = 0x02;
 
         // Tight atomic micro-spin limits (ticks computed via Stopwatch.Frequency so zero Thread.Sleep mid-transaction)
-        private static readonly long ReadyTimeoutTicks = (Stopwatch.Frequency * 12) / 1000; // 12 ms before command
-        private static readonly long IbfAtomicTicks    = (Stopwatch.Frequency * 4) / 1000;  // 4 ms mid-command cap
-        private static readonly long ObfAtomicTicks    = (Stopwatch.Frequency * 5) / 1000;  // 5 ms OBF soft cap
+        private static readonly long ReadyTimeoutTicks = (Stopwatch.Frequency * 20) / 1000; // 20 ms before command
+        private static readonly long IbfAtomicTicks    = (Stopwatch.Frequency * 8) / 1000;  // 8 ms mid-command cap
+        private static readonly long ObfAtomicTicks    = (Stopwatch.Frequency * 8) / 1000;  // 8 ms OBF soft cap
         private const int DRAIN_MAX_READS = 6;
 
         private static readonly string[] SensorNames = new string[]
@@ -852,28 +852,43 @@ namespace ThinkFanControl
                         continue;
                     }
 
-                    _sensorDeadStreak[i] = 0;
-                    _sensorKnownDead[i] = false;
-
-                    // Only perform a 2nd verification read if temperature jumped > 6 C from previous cycle
                     int prev = _sensorPrev[i];
-                    if (prev > 0 && Math.Abs((int)raw1 - prev) > 6)
+                    if (prev == 0)
                     {
+                        // Brand-new sensor discovery: require paired read confirmation (|raw1 - raw2| <= 2)
+                        // so a single collided acpi.sys byte (e.g. 0x10 = 16 C on dead BAT2 slot) is NEVER accepted!
                         byte raw2;
-                        if (ReadEcByteAtomic(addr, out raw2, out r) && Math.Abs((int)raw1 - (int)raw2) <= 3)
+                        if (!ReadEcByteAtomic(addr, out raw2, out r) ||
+                            raw2 <= 5 || raw2 >= 118 ||
+                            Math.Abs((int)raw1 - (int)raw2) > 2)
+                        {
+                            continue;
+                        }
+                        raw1 = raw2;
+                    }
+                    else if (Math.Abs((int)raw1 - prev) > 6)
+                    {
+                        // Active sensor jumped > 6 C: verify with a 2nd atomic read to reject acpi.sys collision spikes
+                        byte raw2;
+                        if (ReadEcByteAtomic(addr, out raw2, out r) &&
+                            raw2 > 5 && raw2 < 118 &&
+                            Math.Abs((int)raw1 - (int)raw2) <= 3)
                         {
                             raw1 = raw2;
                         }
                         else
                         {
-                            // Single-byte acpi.sys collision spike -> keep previous valid reading for this sensor
                             raw1 = (byte)prev;
                         }
                     }
 
+                    _sensorDeadStreak[i] = 0;
+                    _sensorKnownDead[i] = false;
+
                     int temp = raw1;
 
-                    if (prev > 0 && !_sensorQuarantined[i] && Math.Abs(temp - prev) >= 20)
+                    // NEVER quarantine CPU sensor (index 0, reg 0x78) - only quarantine erratic secondary slots
+                    if (i != 0 && prev > 0 && !_sensorQuarantined[i] && Math.Abs(temp - prev) >= 20)
                     {
                         int loJ = Math.Min(prev, temp);
                         int hiJ = Math.Max(prev, temp);
@@ -890,7 +905,7 @@ namespace ThinkFanControl
                         }
                     }
                     _sensorPrev[i] = temp;
-                    if (_sensorQuarantined[i]) continue;
+                    if (i != 0 && _sensorQuarantined[i]) continue;
 
                     string sName = SensorNames[i];
                     snap.Sensors[sName] = temp;
